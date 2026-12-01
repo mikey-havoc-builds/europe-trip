@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.3.0';
+const VERSION = '1.5.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -70,7 +70,47 @@ const S = {
   pos: null, lastDay: null, syncing: false, maps: []
 };
 for (const k of ['wiki', 'hours', 'geo', 'wx']) S.cache[k] = S.cache[k] || {};
-const saveUser = () => LS.set('user', S.user), saveCache = () => LS.set('cache', S.cache), savePrefs = () => LS.set('prefs', S.prefs);
+const saveCache = () => LS.set('cache', S.cache), savePrefs = () => LS.set('prefs', S.prefs);
+
+/* ---------- change records: every change is a timestamped record, so phones can merge them (latest change wins) ---------- */
+S.dev = LS.get('dev', '') || (() => { const d = 'd' + Math.random().toString(36).slice(2, 10); LS.set('dev', d); return d; })();
+S.rec = LS.get('rec', null);
+if (!S.rec) {
+  S.rec = {}; const t = S.user.ts || 1, put = (k, v) => { S.rec[k] = {v, t, d: S.dev}; };
+  for (const a of S.user.added || []) put('added:' + a.id, a);
+  for (const [k, v] of Object.entries(S.user.edits || {})) put('edit:' + k, v);
+  for (const k of S.user.hidden || []) put('hidden:' + k, true);
+  for (const k of S.user.detached || []) put('detached:' + k, true);
+  for (const [it, arr] of Object.entries(S.user.links || {})) for (const l of arr) put('link:' + l.id, {...l, itemId: it});
+  const up = [];
+  for (const [it, arr] of Object.entries(LS.get('fidx', {}))) for (const f of arr) { put('file:' + f.id, {...f, itemId: it}); up.push(f.id); }
+  LS.set('rec', S.rec); LS.set('upq', up); if (Object.keys(S.rec).length) LS.set('dirty', Date.now());
+}
+function deriveUser() {
+  const u = {added: [], edits: {}, hidden: [], detached: [], links: {}}, fidx = {};
+  for (const [k, r] of Object.entries(S.rec).sort((a, b) => a[1].t - b[1].t)) {
+    if (!r || r.v == null || r.v === false) continue;
+    const c = k.indexOf(':'), kind = k.slice(0, c), id = k.slice(c + 1);
+    if (kind === 'added') u.added.push(r.v); else if (kind === 'edit') u.edits[id] = r.v; else if (kind === 'hidden') u.hidden.push(id);
+    else if (kind === 'detached') u.detached.push(id);
+    else if (kind === 'link') (u.links[r.v.itemId] = u.links[r.v.itemId] || []).push(r.v);
+    else if (kind === 'file') (fidx[r.v.itemId] = fidx[r.v.itemId] || []).push(r.v);
+  }
+  S.user = u; S.fidx = fidx;
+}
+deriveUser();
+const live = k => !!(S.rec[k] && S.rec[k].v != null && S.rec[k].v !== false);
+function setRec(key, v) { const t = Math.max(Date.now(), (S.rec[key] && S.rec[key].t || 0) + 1); S.rec[key] = {v: v ?? null, t, d: S.dev}; }
+function commit() { LS.set('rec', S.rec); LS.set('dirty', Date.now()); deriveUser(); rebuild(); shareSoon(); }
+function mergeRecs(rec) {
+  let changed = false;
+  for (const [k, r] of Object.entries(rec || {})) {
+    if (!r || typeof r.t !== 'number') continue; const l = S.rec[k];
+    if (!l || r.t > l.t || (r.t === l.t && String(r.d) > String(l.d))) { S.rec[k] = r; changed = true; }
+  }
+  if (changed) { LS.set('rec', S.rec); deriveUser(); }
+  return changed;
+}
 
 function normalise(base) {
   const out = [];
@@ -91,7 +131,9 @@ function normalise(base) {
 let ITEMS = [];
 function rebuild() {
   const hidden = new Set(S.user.hidden || []);
+  const gone = new Set([...hidden, ...(S.user.detached || [])]);
   ITEMS = normalise(S.base).filter(i => !hidden.has(i.id)).map(i => S.user.edits[i.id] ? {...i, ...S.user.edits[i.id], id: i.id} : i)
+    .map(i => i.type === 'plan' && i.stops ? {...i, stops: i.stops.map((st, k) => ({...st, k})).filter(st => !gone.has(`${i.id}-${st.k}`))} : i)
     .concat((S.user.added || []).filter(i => !hidden.has(i.id)));
 }
 const byId = id => ITEMS.find(i => i.id === id);
@@ -101,9 +143,9 @@ function allPlaces(i) {
   if (i.type === 'plan') return i.stops || [];
   return i.place ? [i.place] : [];
 }
-function stopItem(plan, idx) {
-  const s = plan.stops[idx];
-  return {id: `${plan.id}-${idx}`, type: 'sight', title: s.name, date: plan.date, place: s, stop: true, planId: plan.id, city: plan.city};
+function stopItem(plan, s, pos) {
+  const {k, ...place} = s;
+  return {id: `${plan.id}-${k}`, type: 'sight', title: s.name, date: plan.date, place, stop: true, n: pos + 1, planId: plan.id, city: plan.city};
 }
 const shortName = p => p ? (p.code || (p.name || '').replace(/\s*\(.*?\)\s*/g, ' ').replace(/ (Bus Station|Bus station|Central Station)$/, '').trim()) : '';
 function titleOf(i) {
@@ -297,7 +339,7 @@ function renderLock(msg = '') {
     <svg viewBox="0 0 24 24" width="56" height="56" fill="#fff" aria-hidden="true"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>
     <h1>Europe trip planner</h1><p>Enter the trip passcode to load the itinerary onto this phone. You only need to do this once.</p>
     <label for="pc" style="font-size:13px;font-weight:600">Passcode</label>
-    <input id="pc" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="word-word-00" required>
+    <input id="pc" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Trip passcode" required>
     <button class="btn" type="submit">Unlock</button><div class="err" id="err">${esc(msg)}</div></form></div>`;
   $('#unlock').addEventListener('submit', async e => {
     e.preventDefault(); const pass = $('#pc').value.trim().toLowerCase(); $('#err').textContent = 'Unlocking…';
@@ -305,7 +347,7 @@ function renderLock(msg = '') {
       const enc = await getJSON('data.enc.json', {cache: 'no-store'});
       const base = await decrypt(enc, pass);
       S.base = base; S.pass = pass; LS.set('base', base); LS.set('pass', pass); LS.set('encv', enc.iv);
-      rebuild(); location.hash = ''; route(); setTimeout(() => sync(false), 800);
+      SKEY = null; rebuild(); location.hash = ''; route(); setTimeout(() => sync(false), 800); shareSoon(1200);
     } catch (err) { $('#err').textContent = navigator.onLine ? 'That passcode didn’t work – check it and try again.' : 'You’re offline. Connect once to load the trip.'; }
   });
 }
@@ -332,7 +374,7 @@ function renderHome() {
     const night = d === end ? null : nightOf(d);
     const nightHTML = d === end ? '' : night ? (night.kind === 'stay' ? `<span class="night">Night: ${esc(titleOf(night.i))}</span>` : `<span class="night">Overnight on ${esc(night.i.number || TYPES[night.i.type])}</span>`) : `<span class="night gap">No accommodation booked</span>`;
     const chips = entriesFor(d).map(e => { const c = chipInfo(e); const type = e.role === 'plan' ? 'sight' : e.i.type;
-      return `<a class="chip ${tcls(type)}" href="#day-${d}~${encodeURIComponent(e.i.id)}"><div class="l1">${IC[type] || IC.other}<span>${esc(c.l1)}</span>${e.role === 'plan' ? (e.i.stops || []).map((_, k) => docBadge(e.i.id + '-' + k)).join('') : docBadge(e.i.id)}</div>${c.l2 ? `<div class="l2">${c.raw ? c.l2 : esc(c.l2)}</div>` : ''}</a>`; }).join('');
+      return `<a class="chip ${tcls(type)}" href="#day-${d}~${encodeURIComponent(e.i.id)}"><div class="l1">${IC[type] || IC.other}<span>${esc(c.l1)}</span>${e.role === 'plan' ? (e.i.stops || []).map(st => docBadge(e.i.id + '-' + st.k)).join('') : docBadge(e.i.id)}</div>${c.l2 ? `<div class="l2">${c.raw ? c.l2 : esc(c.l2)}</div>` : ''}</a>`; }).join('');
     html += `<div class="dayrow${d === t ? ' today' : ''}" id="d-${d}" data-day="${d}" role="link" tabindex="0" aria-label="${esc(fmtDL(d))}"><div class="dnum"><div class="w">${WD[p.wd]}</div><div class="n">${p.d}</div><div class="t">Day ${k + 1}</div></div>
       <div><div class="dhead"><span class="city">${esc(city || '—')}</span>${nightHTML}</div>${chips ? `<div class="chips">${chips}</div>` : '<div class="empty">Free day – tap to add plans</div>'}</div></div>`;
   }
@@ -355,7 +397,7 @@ function scrollToDay(d, instant) {
   const y = el.getBoundingClientRect().top + window.scrollY - ($('.top').offsetHeight + 40);
   window.scrollTo({top: y, behavior: instant ? 'auto' : 'smooth'});
 }
-const syncText = () => S.syncing ? 'Updating live info…' : `Live info updated ${ago(S.prefs.lastSync)}${navigator.onLine ? '' : ' · offline'}`;
+const syncText = () => (S.syncing ? 'Updating live info…' : `Live info updated ${ago(S.prefs.lastSync)}${navigator.onLine ? '' : ' · offline'}`) + (S.tok ? ' · ' + shText() : '');
 
 /* ---------- day page ---------- */
 function renderDay(d, hl) {
@@ -366,14 +408,14 @@ function renderDay(d, hl) {
   const night = d === end ? null : nightOf(d);
   const cards = [];
   for (const e of es) { if (e.role !== 'plan') cards.push({i: e.i, role: e.role}); }
-  const stops = plan ? (plan.i.stops || []).map((s, ix) => ({i: stopItem(plan.i, ix), role: 'stop'})) : [];
+  const stops = plan ? (plan.i.stops || []).map((s, ix) => ({i: stopItem(plan.i, s, ix), role: 'stop'})) : [];
   const all = cards.concat(stops);
   const nav = `<a class="ib" href="#day-${addDays(d, -1)}" aria-label="Previous day" ${d <= start ? 'style="visibility:hidden"' : ''}>${IC.back}</a><a class="ib" href="#day-${addDays(d, 1)}" aria-label="Next day" ${d >= end ? 'style="visibility:hidden"' : ''}>${IC.next}</a>`;
   view().innerHTML = header(fmtDL(d), `${esc(city)} · Day ${k + 1}<div class="wx" id="wx"></div>`, '#', nav) + `<div class="wrap">
     <div class="locbar" id="locbar">${IC.loc}<span id="locmsg">${S.pos ? 'Travel times from your location' : 'Show travel times from where you are'}</span><button class="btn sm" id="locbtn">${S.pos ? 'Refresh' : 'Use my location'}</button></div>
     ${all.some(c => hasLL(placeOf(c.i))) ? '<div class="dmap" id="dmap" role="img" aria-label="Map of the day"></div>' : ''}
     ${night ? `<div class="night" style="margin:0 2px 10px">${night.kind === 'stay' ? 'Tonight: ' + esc(titleOf(night.i)) : 'Overnight on ' + esc(night.i.number || TYPES[night.i.type])}</div>` : (d === end ? '' : '<div class="note" style="margin:0 0 10px">No accommodation booked for tonight.</div>')}
-    ${cards.length ? `<h4 style="margin:4px 2px 8px;color:var(--mute);font-size:13px">Bookings & travel</h4><div class="tl">${cards.map((c, ix) => actCard(c, ix, hl)).join('')}</div>` : ''}
+    ${cards.length ? `<h4 style="margin:4px 2px 8px;color:var(--mute);font-size:13px">Travel, stays & activities</h4><div class="tl">${cards.map((c, ix) => actCard(c, ix, hl)).join('')}</div>` : ''}
     ${plan ? `<h4 style="margin:16px 2px 8px;color:var(--mute);font-size:13px">Day plan</h4><div class="planbox" id="a-${esc(plan.i.id)}"><b>Plan</b>${esc(plan.i.text)} <a href="#edit-${encodeURIComponent(plan.i.id)}" class="copy">Edit</a></div>
       <div class="tl">${stops.map((c, ix) => actCard(c, cards.length + ix, hl && hl === plan.i.id ? null : hl)).join('')}</div>` : ''}
     ${!all.length && !plan ? '<p class="empty" style="font-size:15px">Nothing planned yet.</p>' : ''}
@@ -406,7 +448,7 @@ function beThere(i) {
 function actCard(c, ix, hl) {
   const i = c.i, role = c.role, type = i.type, p = placeOf(i);
   const when = role === 'arr' || role === 'out' ? i.endTime : i.time;
-  const lbl = {start: JOURNEY.has(type) ? 'Dep' : 'Start', arr: 'Arr', in: 'Check in', out: 'Check out', stop: `Stop ${+i.id.split('-').pop() + 1}`}[role] || '';
+  const lbl = {start: JOURNEY.has(type) ? 'Dep' : 'Start', arr: 'Arr', in: 'Check in', out: 'Check out', stop: `Stop ${i.n}`}[role] || '';
   let sum = '';
   if (JOURNEY.has(type)) sum = `${esc((i.from || {}).name)} → ${esc((i.to || {}).name)}`;
   else if (type === 'stay') { const n = dayDiff(i.date, i.endDate || i.date); sum = role === 'out' ? 'Checking out today' : `${n} night${n === 1 ? '' : 's'} · until ${esc(fmtD(i.endDate))}`; }
@@ -426,7 +468,7 @@ function dayMap(all) {
   const el = $('#dmap'); if (!el || !window.L) return;
   const map = L.map(el, {zoomControl: false, attributionControl: true, dragging: true, scrollWheelZoom: false}); tiles(map); S.maps.push(map);
   const pts = [];
-  all.forEach((c, ix) => { const t = c.role === 'arr' ? c.i.to : placeOf(c.i); if (hasLL(t)) { pts.push([t.lat, t.lon]); L.marker([t.lat, t.lon], {icon: pin(c.i.type, c.role === 'stop' ? +c.i.id.split('-').pop() + 1 : '•')}).addTo(map).on('click', () => location.hash = '#act-' + encodeURIComponent(c.i.id)); } });
+  all.forEach((c, ix) => { const t = c.role === 'arr' ? c.i.to : placeOf(c.i); if (hasLL(t)) { pts.push([t.lat, t.lon]); L.marker([t.lat, t.lon], {icon: pin(c.i.type, c.role === 'stop' ? c.i.n : '•')}).addTo(map).on('click', () => location.hash = '#act-' + encodeURIComponent(c.i.id)); } });
   // keep the map local: drop far-away points (e.g. departure airports on travel days) if the rest cluster
   const near = pts.filter(p => hav({lat: p[0], lon: p[1]}, {lat: pts[pts.length - 1][0], lon: pts[pts.length - 1][1]}) < 80);
   const use = near.length ? near : pts;
@@ -468,7 +510,7 @@ async function dayTimes(all) {
 /* ---------- activity detail ---------- */
 function findAny(id) {
   const m = id.match(/^(p-\d{4}-\d{2}-\d{2})-(\d+)$/);
-  if (m) { const plan = byId(m[1]); if (plan && plan.stops && plan.stops[+m[2]]) return stopItem(plan, +m[2]); }
+  if (m) { const plan = byId(m[1]); const st = plan && (plan.stops || []).find(x => x.k === +m[2]); if (st) return stopItem(plan, st, plan.stops.indexOf(st)); }
   return byId(id);
 }
 function renderAct(id) {
@@ -500,7 +542,7 @@ function renderAct(id) {
   for (const [k, v] of Object.entries(i.details || {})) extra.push([k, v, /ticket/i.test(k)]);
   const kv = r => `<dl class="kv">${r.map(([k, v, cp]) => `<dt>${esc(k)}</dt><dd>${esc(v)}${cp ? ` <button class="copy" data-copy="${esc(v)}">Copy</button>` : ''}</dd>`).join('')}</dl>`;
   const back = '#day-' + i.date + '~' + encodeURIComponent(i.stop ? i.planId : i.id);
-  const editable = !i.stop;
+  const editable = true;
   view().innerHTML = header(fmtD(i.date), esc(i.city || cityOf(p) || ''), back, editable ? `<a class="ib" href="#edit-${encodeURIComponent(i.id)}">Edit</a>` : '') + `<div class="wrap">
     <div class="hero ${tcls(i.type)}"><img id="himg" alt="" class="hidden"><div class="in"><span class="pill">${esc(TYPES[i.type] || 'Activity')}</span><h2>${esc(titleOf(i))}</h2>
       ${J ? `<div class="route"><div class="big">${esc(i.time || '')}</div><div>${esc(i.from && i.from.name)}</div><div class="big">${esc(i.endTime || '')}</div><div>${esc(i.to && i.to.name)}${i.endDate > i.date ? ` <b>+${dayDiff(i.date, i.endDate)}</b>` : ''}</div></div>` : ''}
@@ -578,15 +620,18 @@ async function actRoute(i, p) {
 
 /* ---------- add / edit ---------- */
 function delItem(id) {
-  if ((S.user.added || []).some(a => a.id === id)) { S.user.added = S.user.added.filter(a => a.id !== id); filesOf(id).forEach(f => removeFile(id, f.id)); delete S.user.links[id]; }
-  else { S.user.hidden = [...new Set([...(S.user.hidden || []), id])]; }
-  delete S.user.edits[id]; S.user.ts = Date.now(); saveUser(); rebuild(); toast('Deleted');
+  if (live('added:' + id)) { setRec('added:' + id, null); for (const f of filesOf(id)) removeFile(id, f.id, true); for (const l of linksOf(id)) setRec('link:' + l.id, null); }
+  else setRec('hidden:' + id, true);
+  if (/^p-\d{4}-\d{2}-\d{2}-\d+$/.test(id)) setRec('hidden:' + id, true);
+  if (S.rec['edit:' + id]) setRec('edit:' + id, null);
+  commit(); toast('Deleted');
 }
 function renderForm(id, date) {
   clearMaps();
-  const it = id ? byId(id) : null;
+  const it = id ? findAny(id) : null;
   if (id && !it) { location.hash = ''; return; }
   if (it && it.type === 'plan') return renderPlanForm(it);
+  let pinned = null;
   const v = it || {type: 'sight', date: date || S.lastDay || tripRange()[0]};
   const pl = v.place || {}, fr = v.from || {}, to = v.to || {};
   const radio = Object.keys(TYPES).map(k => `<label class="${tcls(k)}"><input type="radio" name="type" value="${k}" ${v.type === k ? 'checked' : ''}><span><i></i>${TYPES[k]}</span></label>`).join('');
@@ -597,9 +642,11 @@ function renderForm(id, date) {
       <div class="two">${f('fromName', 'From', fr.code || fr.name)}${f('toName', 'To', to.code || to.name)}</div>
       ${f('fromAddr', 'Departure address or station', fr.addr || (fr.code ? '' : ''), 'text', 'placeholder="e.g. Gare de Lyon, Paris"')}${f('toAddr', 'Arrival address or station', to.addr || '', 'text', 'placeholder="e.g. Milano Centrale"')}</div>
     <div id="g-p">${f('title', 'Name', it && !JOURNEY.has(it.type) ? (it.title || pl.name) : '', 'text', 'placeholder="e.g. Hotel name, museum, restaurant"')}
-      ${f('addr', 'Address', pl.addr || '', 'text', 'placeholder="Street, city"')}</div>
+      ${f('addr', 'Address', pl.addr || '', 'text', 'placeholder="Street, city"')}
+      <div style="margin:-4px 0 12px"><button class="btn sm" type="button" id="here">${IC.loc}Use where I am now</button> <span class="src" id="heremsg">${hasLL(pl) && !pl.addr ? 'Currently on the map at the place’s own position – type an address to move it.' : ''}</span></div></div>
     <div class="two">${f('date', '<span id="l-date">Date</span>', v.date, 'date', 'required')}${f('time', '<span id="l-time">Time</span>', v.time || '', 'time')}</div>
     <div class="two">${f('endDate', '<span id="l-edate">End date</span>', v.endDate && v.endDate !== v.date ? v.endDate : (v.endDate || ''), 'date')}${f('endTime', '<span id="l-etime">End time</span>', v.endTime || '', 'time')}</div>
+    ${it ? '<p class="src" style="margin:-4px 0 12px">Change the date to move this on the calendar – the end, arrival or check-out date moves with it.</p>' : ''}
     ${f('tz', 'Time zone (optional)', v.tz || '', 'text', 'placeholder="e.g. GMT+1"')}
     <div class="two">${f('conf', 'Confirmation', v.conf || '')}${f('phone', 'Phone', v.phone || '', 'tel')}</div>
     ${f('website', 'Website', v.website || '', 'url', 'placeholder="https://"')}
@@ -613,40 +660,71 @@ function renderForm(id, date) {
     $('#l-edate').textContent = t === 'stay' ? 'Check-out date' : J ? 'Arrival date' : 'End date (optional)';
     $('#l-etime').textContent = t === 'stay' ? 'Check-out time' : J ? 'Arrives' : 'Ends'; };
   $$('input[name=type]').forEach(r => r.addEventListener('change', sync)); sync();
+  let lastD = $('#f-date').value;
+  $('#f-date').addEventListener('change', () => { const nd = $('#f-date').value, ed = $('#f-endDate');
+    if (nd && lastD && ed.value) ed.value = addDays(ed.value, dayDiff(lastD, nd)); if (nd) lastD = nd; });
+  $('#f-addr').addEventListener('input', () => { pinned = null; $('#heremsg').textContent = ''; });
+  $('#here').addEventListener('click', async () => {
+    $('#heremsg').textContent = 'Finding you…'; await locate(true);
+    if (!S.pos) { $('#heremsg').textContent = 'Location unavailable – allow location for this app in Settings.'; return; }
+    pinned = {lat: S.pos.lat, lon: S.pos.lon}; let addr = `${pinned.lat.toFixed(5)}, ${pinned.lon.toFixed(5)}`;
+    try { const j = await getJSON(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${pinned.lat}&lon=${pinned.lon}`, {headers: {'Accept-Language': 'en'}});
+      if (j.display_name) addr = j.display_name.split(', ').slice(0, 5).join(', '); } catch {}
+    $('#f-addr').value = addr; $('#heremsg').textContent = 'Pinned to where you are now.';
+  });
   $('#frm').addEventListener('submit', async e => {
     e.preventDefault(); const fd = Object.fromEntries(new FormData(e.target).entries()); const t = fd.type, J = JOURNEY.has(t);
     if (!fd.date) { $('#ferr').textContent = 'Please choose a date.'; return; }
     if (J && !(fd.fromName && fd.toName)) { $('#ferr').textContent = 'Please fill in From and To.'; return; }
     if (!J && !fd.title) { $('#ferr').textContent = 'Please give it a name.'; return; }
     if (t === 'stay' && (!fd.endDate || fd.endDate <= fd.date)) { $('#ferr').textContent = 'Check-out date must be after check-in.'; return; }
+    if (fd.endDate && fd.endDate < fd.date) { $('#ferr').textContent = J ? 'Arrival date is before the departure date.' : 'End date is before the start date.'; return; }
     $('#ferr').textContent = navigator.onLine ? 'Saving and finding the location…' : 'Saving…';
     const n = {id: it ? it.id : 'u' + Date.now().toString(36), type: t, date: fd.date, time: fd.time, endDate: fd.endDate || fd.date, endTime: fd.endTime, tz: fd.tz,
       conf: fd.conf, phone: fd.phone, website: fd.website, notes: fd.notes, details: it ? it.details : undefined, terminal: it ? it.terminal : undefined, airline: it ? it.airline : undefined, operator: it ? it.operator : undefined, user: true};
-    const loc = async (name, addr, old) => {
+    const pinRef = pinned ? {...pinned, addr: fd.addr} : null;
+    const loc = async (name, addr, old, usePin) => {
+      const pin = usePin ? pinRef : null;
       const o = {...(old || {})};
       const isCode = /^[A-Z]{3}$/.test(name.trim());
       o.code = isCode ? name.trim() : (o.code && o.code === name ? o.code : undefined);
       o.name = isCode && o.name && o.code === name.trim() ? o.name : name; o.addr = addr;
       const changed = !old || (old.addr || '') !== addr || (old.code || old.name || '') !== name;
+      if ((old && (old.code || old.name || '') !== name) || !old) { delete o.wiki; delete o.osm; }
+      if (pin && addr === pin.addr) { o.lat = pin.lat; o.lon = pin.lon; return o; }
       if (changed || !hasLL(old)) { const g = await geocode(addr || (isCode ? name + ' airport' : name)); if (g) { o.lat = g.lat; o.lon = g.lon; } else if (changed) { delete o.lat; delete o.lon; } }
       return o;
     };
     if (J) { n.number = fd.number; n.from = await loc(fd.fromName, fd.fromAddr, it && it.from); n.to = await loc(fd.toName, fd.toAddr, it && it.to); }
-    else { n.title = fd.title; n.place = await loc(fd.title, fd.addr, it && it.place); if (it && it.place) { n.place.wiki = it.place.wiki; n.place.osm = it.place.osm; } if (it && it.city) n.city = it.city; }
+    else {
+      n.title = fd.title; n.place = await loc(fd.title, fd.addr, it && it.place, true);
+      const moved = it && it.place && (!hasLL(n.place) || n.place.lat !== it.place.lat || n.place.lon !== it.place.lon);
+      if (it && it.city && !moved) n.city = it.city;
+    }
+    const lost = [n.place, n.from, n.to].some(p => p && (p.addr || '') && !hasLL(p));
     Object.keys(n).forEach(k => n[k] === undefined && delete n[k]);
-    if (!it || it.user && (S.user.added || []).some(a => a.id === it.id)) { S.user.added = (S.user.added || []).filter(a => a.id !== n.id).concat(n); }
-    else { S.user.edits[n.id] = n; }
-    S.user.ts = Date.now(); saveUser(); rebuild(); toast('Saved'); location.hash = '#act-' + encodeURIComponent(n.id);
+    if (!it || live('added:' + it.id) || it.stop) {
+      // a plan stop that's edited becomes its own activity (same id, so its tickets & documents stay attached)
+      if (it && it.stop) setRec('detached:' + it.id, true);
+      setRec('added:' + n.id, n);
+    } else setRec('edit:' + n.id, n);
+    commit(); S.lastDay = n.date;
+    toast(it && it.date !== n.date ? `Moved to ${fmtD(n.date)}` : lost ? 'Saved – couldn’t find that address on the map' : 'Saved');
+    location.hash = '#act-' + encodeURIComponent(n.id);
   });
 }
 function renderPlanForm(it) {
   view().innerHTML = header('Edit day plan', esc(fmtDL(it.date)), '#day-' + it.date) + `<form class="wrap" id="pf">
-    <div class="f"><label for="pc1">City</label><input id="pc1" name="city" value="${esc(it.city || '')}"></div>
+    <div class="two"><div class="f"><label for="pd1">Date</label><input id="pd1" name="date" type="date" value="${esc(it.date)}" required></div>
+    <div class="f"><label for="pc1">City</label><input id="pc1" name="city" value="${esc(it.city || '')}"></div></div>
+    <p class="src" style="margin:-4px 0 12px">Changing the date moves the whole plan and its stops. To move one stop, open it and tap Edit.</p>
     <div class="f"><label for="pt1">Plan</label><textarea id="pt1" name="text" style="min-height:160px">${esc(it.text || '')}</textarea></div>
     <p class="src">The stops on the map come from the original itinerary. To add a new place with a map and directions, use Add › Sightseeing.</p>
     <div class="links"><button class="btn pri" type="submit" style="flex:1">Save</button></div></form>`;
   $('#pf').addEventListener('submit', e => { e.preventDefault(); const fd = Object.fromEntries(new FormData(e.target).entries());
-    S.user.edits[it.id] = {...(S.user.edits[it.id] || {}), city: fd.city, text: fd.text}; S.user.ts = Date.now(); saveUser(); rebuild(); toast('Saved'); location.hash = '#day-' + it.date; });
+    if (fd.date !== it.date && ITEMS.some(x => x.type === 'plan' && x.date === fd.date && x.id !== it.id)) { toast(`${fmtD(fd.date)} already has a day plan – move single stops instead`); return; }
+    setRec('edit:' + it.id, {...(S.user.edits[it.id] || {}), city: fd.city, text: fd.text, date: fd.date || it.date}); commit();
+    S.lastDay = fd.date; toast(fd.date !== it.date ? `Moved to ${fmtD(fd.date)}` : 'Saved'); location.hash = '#day-' + fd.date; });
 }
 
 /* ---------- tickets & documents ---------- */
@@ -664,12 +742,9 @@ const DB = (() => {
   const req = r => new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
   const st = async mode => (await open()).transaction('files', mode).objectStore('files');
   return {put: async f => req((await st('readwrite')).put(f)), get: async id => req((await st('readonly')).get(id)),
-    del: async id => req((await st('readwrite')).delete(id)), all: async () => req((await st('readonly')).getAll())};
+    del: async id => req((await st('readwrite')).delete(id)), all: async () => req((await st('readonly')).getAll()), keys: async () => req((await st('readonly')).getAllKeys())};
 })();
 // light index of stored files so lists render without reading the files themselves
-S.fidx = LS.get('fidx', {});
-const saveFidx = () => LS.set('fidx', S.fidx);
-S.user.links = S.user.links || {};
 const linksOf = id => (S.user.links[id] || []);
 const filesOf = id => (S.fidx[id] || []);
 const docCount = id => linksOf(id).length + filesOf(id).length;
@@ -693,29 +768,25 @@ async function addFiles(itemId, files) {
     let name = f.name || 'Document'; if (type === 'image/jpeg' && !/\.jpe?g$/i.test(name)) name = name.replace(/\.\w+$/, '') + '.jpg';
     const rec = {id: 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), itemId, name, type, size: buf.byteLength, added: Date.now(), data: buf};
     try { await DB.put(rec); } catch { toast('Couldn’t save – the phone may be low on storage'); continue; }
-    (S.fidx[itemId] = S.fidx[itemId] || []).push({id: rec.id, name, type, size: rec.size});
+    setRec('file:' + rec.id, {id: rec.id, itemId, name, type, size: rec.size}); queue('upq', rec.id);
     n++;
   }
-  saveFidx();
+  if (n) commit();
   if (n && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   return n;
 }
-async function removeFile(itemId, fid) {
+async function removeFile(itemId, fid, noCommit) {
+  setRec('file:' + fid, null); queue('delq', fid); unqueue('upq', fid);
+  if (!noCommit) commit();
   try { await DB.del(fid); } catch {}
-  S.fidx[itemId] = filesOf(itemId).filter(f => f.id !== fid); if (!S.fidx[itemId].length) delete S.fidx[itemId]; saveFidx();
 }
-function addLink(itemId, title, url) {
-  (S.user.links[itemId] = S.user.links[itemId] || []).push({id: 'l' + Date.now().toString(36), title, url});
-  S.user.ts = Date.now(); saveUser();
-}
-function removeLink(itemId, lid) {
-  S.user.links[itemId] = linksOf(itemId).filter(l => l.id !== lid); if (!S.user.links[itemId].length) delete S.user.links[itemId];
-  S.user.ts = Date.now(); saveUser();
-}
+function addLink(itemId, title, url) { const id = 'l' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); setRec('link:' + id, {id, itemId, title, url}); commit(); }
+function removeLink(itemId, lid) { setRec('link:' + lid, null); commit(); }
 let viewerURL = null;
 async function openFile(fid) {
-  const rec = await DB.get(fid).catch(() => null);
-  if (!rec) { toast('That file isn’t on this phone'); return; }
+  let rec = await DB.get(fid).catch(() => null);
+  if (!rec && navigator.onLine) { toast('Downloading…'); rec = await fetchDoc(fid).catch(() => null); }
+  if (!rec) { toast(navigator.onLine ? 'That file isn’t available yet – it’s still uploading from the other phone' : 'Connect to the internet to download this file'); return; }
   const blob = new Blob([rec.data], {type: rec.type});
   if (viewerURL) URL.revokeObjectURL(viewerURL); viewerURL = URL.createObjectURL(blob);
   const isImg = /^image\//.test(rec.type), isPdf = rec.type === 'application/pdf';
@@ -788,38 +859,164 @@ const bufToB64 = buf => { const b = new Uint8Array(buf); let s = ''; for (let k 
 const b64ToBuf = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
 async function backupFile() {
   const files = (await DB.all().catch(() => [])).map(f => ({...f, data: bufToB64(f.data)}));
-  const json = JSON.stringify({kind: 'trip-backup', v: 1, user: S.user, files});
+  const json = JSON.stringify({kind: 'trip-backup', v: 2, rec: S.rec, files});
   return new File([json], `trip-backup-${today()}.json`, {type: 'application/json'});
 }
 function mergeUser(o) {
-  const ids = new Set((S.user.added || []).map(a => a.id));
-  S.user.added = (S.user.added || []).map(a => (o.added || []).find(b => b.id === a.id) || a).concat((o.added || []).filter(b => !ids.has(b.id)));
-  S.user.edits = {...(S.user.edits || {}), ...(o.edits || {})}; S.user.hidden = [...new Set([...(S.user.hidden || []), ...(o.hidden || [])])];
-  for (const [k, arr] of Object.entries(o.links || {})) { const have = new Set(linksOf(k).map(l => l.id)); S.user.links[k] = linksOf(k).concat(arr.filter(l => !have.has(l.id) && safeUrl(l.url))); }
-  S.user.ts = Date.now(); saveUser(); rebuild();
+  if (o.rec) { if (mergeRecs(o.rec)) { LS.set('dirty', Date.now()); rebuild(); shareSoon(); } return; }
+  // older share codes / backups
+  for (const x of o.added || []) if (!S.rec['added:' + x.id]) setRec('added:' + x.id, x);
+  for (const [k, v] of Object.entries(o.edits || {})) setRec('edit:' + k, v);
+  for (const k of o.hidden || []) setRec('hidden:' + k, true);
+  for (const k of o.detached || []) setRec('detached:' + k, true);
+  for (const [it, arr] of Object.entries(o.links || {})) for (const l of arr) if (!S.rec['link:' + l.id] && safeUrl(l.url)) setRec('link:' + l.id, {...l, itemId: it});
+  commit();
 }
 async function importBackup(file) {
   const o = JSON.parse(await file.text()); if (o.kind !== 'trip-backup') throw new Error('not a backup');
-  mergeUser(o.user || {}); let n = 0;
+  mergeUser(o.rec ? {rec: o.rec} : (o.user || {})); let n = 0;
+  const have = new Set(await DB.keys().catch(() => []));
   for (const f of o.files || []) {
-    if (filesOf(f.itemId).some(x => x.id === f.id)) continue;
-    await DB.put({...f, data: b64ToBuf(f.data)}); (S.fidx[f.itemId] = S.fidx[f.itemId] || []).push({id: f.id, name: f.name, type: f.type, size: f.size}); n++;
+    if (have.has(f.id)) continue;
+    await DB.put({...f, data: b64ToBuf(f.data)}); n++;
+    if (!S.rec['file:' + f.id]) { setRec('file:' + f.id, {id: f.id, itemId: f.itemId, name: f.name, type: f.type, size: f.size}); queue('upq', f.id); }
   }
-  saveFidx(); return n;
+  commit(); return n;
 }
+
+/* ---------- sync between phones: encrypted with the trip passcode, stored on the app's GitHub repo (branch "sync") ---------- */
+const REPO = 'mikey-havoc-builds/europe-trip', BR = 'sync';
+const queue = (k, id) => { const q = LS.get(k, []); if (!q.includes(id)) { q.push(id); LS.set(k, q); } };
+const unqueue = (k, id) => LS.set(k, LS.get(k, []).filter(x => x !== id));
+S.tok = LS.get('tok', '');
+S.sh = {busy: false, again: false, last: LS.get('shlast', 0), err: '', devices: LS.get('shdev', 0), timer: null, off: false};
+async function gh(path, opt = {}, raw = false) {
+  const r = await fetch(`https://api.github.com/repos/${REPO}${path}`, {...opt, cache: 'no-store', headers: {Authorization: 'Bearer ' + S.tok,
+    Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(opt.body ? {'Content-Type': 'application/json'} : {})}});
+  if (r.status === 404) return null;
+  if (!r.ok) { const e = new Error('GitHub ' + r.status); e.status = r.status; throw e; }
+  return raw ? r.arrayBuffer() : r.status === 204 ? true : r.json();
+}
+let SKEY = null;
+async function syncKey(salt) {
+  if (SKEY && SKEY.salt === salt && SKEY.pass === S.pass) return SKEY.key;
+  const km = await crypto.subtle.importKey('raw', new TextEncoder().encode(S.pass), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({name: 'PBKDF2', salt: new Uint8Array(b64ToBuf(salt)), iterations: 310000, hash: 'SHA-256'}, km, {name: 'AES-GCM', length: 256}, false, ['encrypt', 'decrypt']);
+  SKEY = {salt, pass: S.pass, key}; return key;
+}
+async function seal(buf) { const iv = crypto.getRandomValues(new Uint8Array(12)); const ct = new Uint8Array(await crypto.subtle.encrypt({name: 'AES-GCM', iv}, SKEY.key, buf)); const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12); return out.buffer; }
+async function unseal(buf) { const b = new Uint8Array(buf); return crypto.subtle.decrypt({name: 'AES-GCM', iv: b.slice(0, 12)}, SKEY.key, b.slice(12)); }
+const TE = new TextEncoder(), TD = new TextDecoder();
+async function ensureToken() {
+  // key.enc holds the sync token encrypted with the trip passcode, so any phone that has unlocked the trip can join automatically
+  if (S.tok && LS.get('ssalt', '')) { await syncKey(LS.get('ssalt', '')); return true; }
+  let kf = null;
+  try { const r = await fetch(`https://raw.githubusercontent.com/${REPO}/${BR}/key.enc?v=${Date.now()}`, {cache: 'no-store'}); if (r.ok) kf = await r.json(); } catch {}
+  if (!kf) return false;
+  await syncKey(kf.salt);
+  const t = JSON.parse(TD.decode(await unseal(b64ToBuf(kf.box))));
+  S.tok = t.token; LS.set('tok', S.tok); LS.set('ssalt', kf.salt); return true;
+}
+async function connectSync(token) {
+  S.tok = token.trim(); SKEY = null;
+  if (!(await gh(''))) throw new Error('That token can’t see the europe-trip repository – check it was made for that repository.');
+  const cur = await gh(`/contents/key.enc?ref=${BR}`);
+  const salt = cur ? JSON.parse(TD.decode(b64ToBuf(cur.content.replace(/\s/g, '')))).salt : bufToB64(crypto.getRandomValues(new Uint8Array(16)).buffer);
+  await syncKey(salt);
+  const box = bufToB64(await seal(TE.encode(JSON.stringify({token: S.tok}))));
+  try { await gh('/contents/key.enc', {method: 'PUT', body: JSON.stringify({message: 'Sync key', branch: BR, content: btoa(JSON.stringify({v: 1, salt, box})), ...(cur ? {sha: cur.sha} : {})})}); }
+  catch (e) { S.tok = ''; throw new Error(e.status === 403 ? 'The token needs “Contents: Read and write” permission.' : 'GitHub refused the token (' + e.status + ').'); }
+  LS.set('tok', S.tok); LS.set('ssalt', salt); LS.set('dirty', Date.now());
+  for (const k of Object.keys(S.rec)) if (k.startsWith('file:') && live(k)) queue('upq', k.slice(5));
+}
+async function fetchDoc(fid) {
+  if (!navigator.onLine || !(await ensureToken())) return null;
+  const buf = await gh(`/contents/files/${fid}.enc?ref=${BR}`, {}, true); if (!buf) return null;
+  const r = S.rec['file:' + fid]; const rec = {...(r && r.v || {id: fid}), added: r ? r.t : Date.now(), data: await unseal(buf)};
+  await DB.put(rec); return rec;
+}
+function shareSoon(ms = 1500) { clearTimeout(S.sh.timer); S.sh.timer = setTimeout(() => shareSync(), ms); }
+async function shareSync() {
+  if (!S.base || !navigator.onLine) { shStatus(); return; }
+  if (S.sh.busy) { S.sh.again = true; return; }
+  S.sh.busy = true; S.sh.err = ''; shStatus();
+  let changed = false;
+  try {
+    if (!(await ensureToken())) { S.sh.off = true; return; }
+    S.sh.off = false;
+    const seen = LS.get('seen', {});
+    const list = ((await gh(`/contents/devices?ref=${BR}`)) || []).filter(f => f.name.endsWith('.enc'));
+    const mine = list.find(f => f.name === S.dev + '.enc');
+    for (const f of list) {
+      if (f === mine || seen[f.name] === f.sha) continue;
+      try { const o = JSON.parse(TD.decode(await unseal(await gh(`/contents/devices/${f.name}?ref=${BR}`, {}, true)))); if (mergeRecs(o.rec)) changed = true; seen[f.name] = f.sha; }
+      catch (e) { console.warn('sync: could not read', f.name, e); }
+    }
+    LS.set('seen', seen); S.sh.devices = list.length + (mine ? 0 : 1); LS.set('shdev', S.sh.devices);
+    // documents: upload new ones, remove deleted ones, download ones from other phones
+    for (const fid of LS.get('upq', [])) {
+      const f = live('file:' + fid) ? await DB.get(fid).catch(() => null) : null;
+      if (f) { try { await gh(`/contents/files/${fid}.enc`, {method: 'PUT', body: JSON.stringify({message: 'Add document', branch: BR, content: bufToB64(await seal(f.data))})}); } catch (e) { if (e.status !== 422) throw e; } }
+      unqueue('upq', fid);
+    }
+    for (const fid of LS.get('delq', [])) {
+      const m = await gh(`/contents/files/${fid}.enc?ref=${BR}`);
+      if (m) await gh(`/contents/files/${fid}.enc`, {method: 'DELETE', body: JSON.stringify({message: 'Remove document', branch: BR, sha: m.sha})});
+      unqueue('delq', fid);
+    }
+    const dirty = LS.get('dirty', 0);
+    if (dirty) {
+      const content = bufToB64(await seal(TE.encode(JSON.stringify({rec: S.rec, ts: Date.now()}))));
+      const put = sha => gh(`/contents/devices/${S.dev}.enc`, {method: 'PUT', body: JSON.stringify({message: 'Update plans', branch: BR, content, ...(sha ? {sha} : {})})});
+      try { await put(mine && mine.sha); } catch (e) { if (e.status !== 409 && e.status !== 422) throw e; const m = await gh(`/contents/devices/${S.dev}.enc?ref=${BR}`); await put(m && m.sha); }
+      if (LS.get('dirty', 0) === dirty) LS.set('dirty', 0); else S.sh.again = true;
+    }
+    const have = new Set(await DB.keys().catch(() => []));
+    for (const [k, r] of Object.entries(S.rec)) {
+      if (!k.startsWith('file:')) continue; const fid = k.slice(5);
+      if (live(k) && !have.has(fid)) { try { await fetchDoc(fid); changed = true; } catch (e) { console.warn('sync: download', fid, e); } }
+      else if (!live(k) && have.has(fid)) await DB.del(fid).catch(() => {});
+    }
+    S.sh.last = Date.now(); LS.set('shlast', S.sh.last);
+  } catch (e) {
+    console.warn('sync', e);
+    if (e.status === 401) { S.tok = ''; LS.del('tok'); }
+    S.sh.err = e.status === 401 || e.status === 403 ? 'The sync token was refused – reconnect it in Settings.' : 'Couldn’t reach the sync server – will retry.';
+  } finally {
+    S.sh.busy = false; shStatus();
+    if (changed) refreshView();
+    if (S.sh.again) { S.sh.again = false; shareSoon(800); }
+  }
+}
+function refreshView() {
+  rebuild();
+  if (/^#(add|edit)/.test(location.hash) || document.querySelector('.viewer')) { toast('Plans updated from another phone'); return; }
+  const y = window.scrollY; route(); requestAnimationFrame(() => window.scrollTo(0, y)); toast('Plans updated from another phone');
+}
+const shText = () => !S.tok && S.sh.off ? 'Sync not set up' : S.sh.busy ? 'Syncing…' : S.sh.err ? S.sh.err : S.sh.last ? `Synced ${ago(S.sh.last)}` : navigator.onLine ? 'Connecting…' : 'Offline – changes will sync later';
+function shStatus() { const a = $('#syncline'); if (a) a.textContent = syncText(); const b = $('#shline'); if (b) b.textContent = shText() + (S.sh.devices > 1 ? ` · ${S.sh.devices} phones sharing` : ''); }
+setInterval(() => { if (document.visibilityState === 'visible') shareSync(); }, 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') shareSoon(300); });
 
 /* ---------- settings / sharing ---------- */
 const b64e = s => btoa(unescape(encodeURIComponent(s))), b64d = s => decodeURIComponent(escape(atob(s)));
 function renderSettings() {
   clearMaps();
-  const code = 'TRIPPLAN1:' + b64e(JSON.stringify({added: S.user.added || [], edits: S.user.edits || {}, hidden: S.user.hidden || [], links: S.user.links || {}, ts: S.user.ts || 0}));
+  const code = 'TRIPPLAN1:' + b64e(JSON.stringify({rec: Object.fromEntries(Object.entries(S.rec).filter(([k]) => !k.startsWith('file:')))}));
   const nAdd = (S.user.added || []).length + Object.keys(S.user.edits || {}).length + (S.user.hidden || []).length;
   view().innerHTML = header('Settings & sharing', 'Version ' + VERSION, '#') + `<div class="wrap">
     <div class="sec"><h4>Live information</h4><p style="margin:0 0 8px">Opening hours, place summaries and weather are saved on this phone so they work offline. Directions refresh whenever you open an activity.</p>
       <p class="src" id="sl">${esc(syncText())}</p>
       <label style="display:flex;gap:10px;align-items:center;margin:8px 0"><input type="checkbox" id="auto" style="width:22px;min-height:22px" ${S.prefs.auto ? 'checked' : ''}> Refresh automatically every 6 hours when online</label>
       <button class="btn pri" id="syncnow">Refresh now</button><p class="src">Tip: tap Refresh now on hotel wifi to save mobile data.</p></div>
-    <div class="sec"><h4>Share your changes</h4><p style="margin:0 0 8px">Additions and edits are saved on this phone (${nAdd} change${nAdd === 1 ? '' : 's'}). To put them on another phone, share this code and paste it there under Import. The code includes links but not stored files – use the backup file below for those.</p>
+    <div class="sec" id="shsec"><h4>Sync between phones</h4>
+      <p style="margin:0 0 6px;font-weight:600" id="shline">${esc(shText())}</p>
+      <p style="margin:0 0 10px">Changes, links and documents added on any phone appear on every other phone that has unlocked the trip, usually within a minute. Everything is encrypted with the trip passcode before it leaves the phone.</p>
+      <div id="shset" class="${S.tok ? 'hidden' : ''}"><p class="src" style="margin:0 0 8px">One-time setup on any one device: create a GitHub token at github.com › Settings › Developer settings › Fine-grained tokens, with <b>Only select repositories: europe-trip</b> and <b>Contents: Read and write</b>, then paste it here. Other phones connect automatically.</p>
+        <div class="f"><label for="shtok">GitHub token</label><input id="shtok" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_…"></div>
+        <button class="btn pri" id="shconnect">Connect</button></div>
+      <button class="btn ${S.tok ? 'pri' : 'hidden'}" id="shnow">Sync now</button></div>
+    <div class="sec"><h4>Share by code (without sync)</h4><p style="margin:0 0 8px">Additions and edits are saved on this phone (${nAdd} change${nAdd === 1 ? '' : 's'}). To put them on another phone, share this code and paste it there under Import. The code includes links but not stored files – use the backup file below for those.</p>
       <div class="links" style="margin-top:0"><button class="btn pri" id="share">Share code</button><button class="btn" id="copycode">Copy code</button></div></div>
     <div class="sec"><h4>Import changes</h4><textarea id="imp" placeholder="Paste a TRIPPLAN1: code"></textarea><button class="btn" id="doimp" style="margin-top:8px">Import and merge</button></div>
     <div class="sec"><h4>Backup file (includes documents)</h4><p style="margin:0 0 8px">Your changes plus every attached ticket and document, in one file. AirDrop or message it to the other phone, then use Import backup file there. Keep a copy in Files or iCloud Drive in case a phone is lost.</p>
@@ -828,6 +1025,14 @@ function renderSettings() {
     <div class="sec"><h4>Install on iPhone</h4><p style="margin:0">In Safari tap Share › Add to Home Screen. The Home Screen app keeps its own copy, so enter the passcode once more after adding it.</p></div>
     <div class="sec"><h4>This phone</h4><button class="btn danger" id="lock">Lock and remove trip from this phone</button></div>
     <p class="src">Maps © OpenStreetMap contributors. Routes: OSRM / FOSSGIS. Hours: OpenStreetMap. Summaries: Wikipedia. Weather: Open-Meteo.</p></div>`;
+  $('#shnow').addEventListener('click', () => shareSync());
+  $('#shconnect').addEventListener('click', async () => {
+    const tk = $('#shtok').value.trim(); if (!tk) { toast('Paste the token first'); return; }
+    $('#shline').textContent = 'Connecting…';
+    try { await connectSync(tk); toast('Sync is on'); await shareSync(); renderSettings(); }
+    catch (e) { $('#shline').textContent = e.message || 'Couldn’t connect'; }
+  });
+  if (!S.tok) shareSync().then(() => { if (S.tok && $('#shset')) renderSettings(); });
   $('#auto').addEventListener('change', e => { S.prefs.auto = e.target.checked; savePrefs(); });
   $('#syncnow').addEventListener('click', () => sync(true));
   $('#share').addEventListener('click', async () => { try { if (navigator.share) await navigator.share({title: 'Trip plan changes', text: code}); else { await navigator.clipboard.writeText(code); toast('Code copied'); } } catch {} });
@@ -847,8 +1052,8 @@ function renderSettings() {
     } catch {} });
   $('#bkfile').addEventListener('change', async e => { const f = e.target.files[0]; if (!f) return;
     try { const n = await importBackup(f); toast(`Imported${n ? ` – ${n} file${n === 1 ? '' : 's'} added` : ''}`); renderSettings(); } catch { toast('That isn’t a trip backup file'); } });
-  $('#lock').addEventListener('click', () => { if (!confirm('Remove the trip and your changes from this phone? Share your changes first if you want to keep them.')) return;
-    ['base', 'pass', 'user', 'cache', 'encv', 'fidx'].forEach(LS.del); try { indexedDB.deleteDatabase('trip-docs'); } catch {} S.fidx = {}; S.base = null; S.user = {added: [], edits: {}, hidden: [], links: {}}; location.hash = ''; renderLock(); });
+  $('#lock').addEventListener('click', () => { if (!confirm('Remove the trip from this phone? Synced changes stay on the other phones.')) return;
+    ['base', 'pass', 'user', 'cache', 'encv', 'fidx', 'rec', 'upq', 'delq', 'dirty', 'seen', 'tok', 'ssalt', 'shlast'].forEach(LS.del); try { indexedDB.deleteDatabase('trip-docs'); } catch {} S.rec = {}; S.tok = ''; SKEY = null; deriveUser(); S.base = null; location.hash = ''; renderLock(); });
 }
 
 /* ---------- sync ---------- */
@@ -860,7 +1065,9 @@ async function sync(manual) {
       const enc = await getJSON('data.enc.json', {cache: 'no-store'});
       if (enc.iv !== LS.get('encv', '')) { const b = await decrypt(enc, S.pass); S.base = b; LS.set('base', b); LS.set('encv', enc.iv); rebuild(); toast('Itinerary updated'); }
     } catch {}
-    for (const a of S.user.added || []) for (const p of allPlaces(a)) if (!hasLL(p) && (p.addr || p.name)) { const g = await geocode(p.addr || p.name); if (g) { p.lat = g.lat; p.lon = g.lon; saveUser(); } await new Promise(r => setTimeout(r, 1100)); }
+    for (const a0 of S.user.added || []) { const a = JSON.parse(JSON.stringify(a0)); let hit = false;
+      for (const p of allPlaces(a)) if (!hasLL(p) && (p.addr || p.name) && !/TBC/i.test(p.addr || '')) { const g = await geocode(p.addr || p.name); if (g) { p.lat = g.lat; p.lon = g.lon; hit = true; } await new Promise(r => setTimeout(r, 1100)); }
+      if (hit) { setRec('added:' + a.id, a); commit(); } }
     const t = today(), list = ITEMS.slice().sort((a, b) => a.date < b.date ? -1 : 1).filter(i => (i.endDate || i.date) >= addDays(t, -1));
     const places = []; for (const i of list) for (const p of allPlaces(i)) places.push({p, i});
     const wq = [...new Set(places.map(x => x.p.wiki).filter(Boolean))].filter(w => !S.cache.wiki[w] || Date.now() - S.cache.wiki[w].ts > 14 * 864e5);
@@ -890,10 +1097,11 @@ function route() {
   renderHome();
 }
 window.addEventListener('hashchange', route);
-window.addEventListener('online', () => { if (S.base && S.prefs.auto && Date.now() - S.prefs.lastSync > 6 * 3600e3) sync(false); const s = $('#syncline'); if (s) s.textContent = syncText(); });
+window.addEventListener('online', () => { shareSoon(500); if (S.base && S.prefs.auto && Date.now() - S.prefs.lastSync > 6 * 3600e3) sync(false); const s = $('#syncline'); if (s) s.textContent = syncText(); });
 window.addEventListener('offline', () => { const s = $('#syncline'); if (s) s.textContent = syncText(); });
 if (S.base) rebuild();
 route();
+if (S.base) shareSoon(1000);
 if (S.base && S.prefs.auto && Date.now() - S.prefs.lastSync > 6 * 3600e3) setTimeout(() => sync(false), 1500);
 if ('serviceWorker' in navigator && location.protocol === 'https:' || location.hostname === 'localhost') navigator.serviceWorker && navigator.serviceWorker.register('sw.js').catch(() => {});
 }

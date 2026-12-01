@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -551,7 +551,7 @@ function renderAct(id) {
     ${p ? `<div class="sec"><h4>${J ? 'Getting to ' + esc(shortName(p)) : 'Location'}</h4>
       <div style="font-weight:650">${esc(p.name || '')}</div>${p.addr ? `<div class="addr">${esc(p.addr)}</div>` : ''}
       ${hasLL(p) ? `<div class="modes" id="modes"></div><div class="src" id="modesrc">Turn on location to see travel times from where you are.</div>
-      <div class="dmapl" id="amap" style="margin-top:10px" role="img" aria-label="Map"></div>` : '<p class="src">No map position yet – add a full address with Edit.</p>'}
+      <div class="dmapl" id="amap" style="margin-top:10px" role="img" aria-label="Map"></div>` : '<div id="actsug"><p class="src">No map position yet.</p></div>'}
       <div class="links"><a class="btn pri" href="${esc(gmaps(p, 'transit'))}" target="_blank" rel="noopener">Google Maps</a>
       <a class="btn" href="${esc(gmaps(p, 'walking'))}" target="_blank" rel="noopener">${IC.walk}Walk</a>
       <a class="btn" href="${esc(amaps(p))}" target="_blank" rel="noopener">Apple Maps</a>
@@ -568,6 +568,15 @@ function renderAct(id) {
   const del = $('#del'); if (del) del.addEventListener('click', () => { if (!confirm('Delete this from the plans on this phone?')) return; delItem(i.id); location.hash = '#day-' + i.date; });
   const lb = $('#locbtn'); if (lb) lb.addEventListener('click', async () => { lb.lastChild.textContent = 'Locating…'; await locate(true); if (!S.pos) toast('Location unavailable – allow it in Settings › Privacy › Location'); actRoute(i, p); lb.lastChild.textContent = 'Refresh'; });
   bindDocs(i.id, () => refreshDocs(i.id));
+  if (p && !hasLL(p) && !JOURNEY.has(i.type) && $('#actsug')) {
+    const box = $('#actsug'), q = (p.addr && !/TBC/i.test(p.addr) ? p.addr : '') || titleOf(i);
+    if (!navigator.onLine) box.innerHTML = '<p class="src">No map position yet – suggestions load when you’re online, or add the address with Edit.</p>';
+    else suggestPlaces(q, i.date).then(list => {
+      if (!$('#actsug')) return;
+      box.innerHTML = sugHTML(list, cityOnDate(i.date)) + '<p class="src">Or add the exact address with Edit.</p>';
+      $$('[data-sug]', box).forEach(b => b.addEventListener('click', async () => { await placeItem(i, list[+b.dataset.sug]); toast('Location set'); renderAct(i.id); }));
+    });
+  }
   actEnrich(i, p);
   if (hasLL(p)) { actMap(i, p); (S.prefs.locOK ? locate(false) : Promise.resolve()).then(() => actRoute(i, p)); }
 }
@@ -618,6 +627,51 @@ async function actRoute(i, p) {
   } catch { src.textContent = `${d.toFixed(1)} km away · estimate (routing service unavailable)`; }
 }
 
+
+/* ---------- location suggestions (OpenStreetMap + Wikipedia, favouring the city for that day) ---------- */
+function cityOnDate(date) {
+  const [start] = tripRange(); let prev = '';
+  for (let d = start; d < date; d = addDays(d, 1)) prev = cityFor(d, prev).split(' → ').pop();
+  const name = (cityFor(date, prev) || prev).split(' → ').pop(), c = CITIES.find(x => x[0] === name);
+  return c ? {name, lat: c[1], lon: c[2]} : null;
+}
+const SUG = {};
+async function suggestPlaces(q, date) {
+  q = (q || '').trim(); if (q.length < 3 || !navigator.onLine) return [];
+  const city = cityOnDate(date), key = q.toLowerCase() + '|' + (city ? city.name : '');
+  if (SUG[key]) return SUG[key];
+  const withCity = city && !q.toLowerCase().includes(city.name.toLowerCase()) ? `${q}, ${city.name}` : q;
+  const osm = [], wik = [];
+  const vb = city ? `&viewbox=${city.lon - .4},${city.lat + .3},${city.lon + .4},${city.lat - .3}` : '';
+  await Promise.all([
+    getJSON(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6${vb}&q=${encodeURIComponent(withCity)}`, {headers: {'Accept-Language': 'en'}})
+      .then(j => j.forEach(r => osm.push({name: r.name || r.display_name.split(',')[0], addr: r.display_name.split(', ').slice(0, 5).join(', '), lat: +r.lat, lon: +r.lon, src: 'OpenStreetMap'}))).catch(() => {}),
+    getJSON(`https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&generator=search&gsrlimit=6&prop=coordinates|description&coprimary=primary&gsrsearch=${encodeURIComponent(city ? q + ' ' + city.name : q)}`)
+      .then(j => Object.values((j.query && j.query.pages) || {}).sort((a, b) => a.index - b.index).forEach(p => { if (p.coordinates && p.coordinates[0]) wik.push({name: p.title, addr: p.description || '', lat: p.coordinates[0].lat, lon: p.coordinates[0].lon, wiki: p.title.replace(/ /g, '_'), src: 'Wikipedia'}); })).catch(() => {})
+  ]);
+  const list = [];
+  for (const p of [...osm, ...wik]) {
+    if (city && hav(p, city) > 60) continue;
+    const twin = list.find(x => hav(x, p) < 0.25);
+    if (twin) { twin.wiki = twin.wiki || p.wiki; if (p.src === 'Wikipedia' && twin.src !== p.src) twin.src = 'OpenStreetMap + Wikipedia'; continue; }
+    list.push({...p});
+  }
+  return (SUG[key] = list.slice(0, 5));
+}
+function sugHTML(list, city) {
+  if (!list.length) return `<p class="src" style="margin:4px 0 0">No matches found${city ? ' near ' + esc(city.name) : ''} – try a fuller name, or type the address.</p>`;
+  return `<div class="src" style="margin:4px 0 6px">Suggested locations${city ? ' near ' + esc(city.name) : ''} – tap the right one:</div><ul class="docs">${list.map((p, k) =>
+    `<li class="doc"><button type="button" class="dl" data-sug="${k}">${IC.sight}<span><b>${esc(p.name)}</b><small>${esc(p.addr || '')}${p.addr ? ' · ' : ''}${esc(p.src)}</small></span></button></li>`).join('')}</ul>`;
+}
+async function placeItem(i, sug) {
+  const place = {...(i.place || {}), name: (i.place && i.place.name) || i.title, addr: sug.addr || sug.name, lat: sug.lat, lon: sug.lon};
+  delete place.osm; if (sug.wiki) place.wiki = sug.wiki; else delete place.wiki;
+  if (live('added:' + i.id)) setRec('added:' + i.id, {...S.rec['added:' + i.id].v, place});
+  else if (i.stop) { const {stop, n, planId, ...rest} = i; setRec('detached:' + i.id, true); setRec('added:' + i.id, {...rest, place, user: true}); }
+  else setRec('edit:' + i.id, {...(S.user.edits[i.id] || {}), place});
+  commit();
+}
+
 /* ---------- add / edit ---------- */
 function delItem(id) {
   if (live('added:' + id)) { setRec('added:' + id, null); for (const f of filesOf(id)) removeFile(id, f.id, true); for (const l of linksOf(id)) setRec('link:' + l.id, null); }
@@ -643,7 +697,8 @@ function renderForm(id, date) {
       ${f('fromAddr', 'Departure address or station', fr.addr || (fr.code ? '' : ''), 'text', 'placeholder="e.g. Gare de Lyon, Paris"')}${f('toAddr', 'Arrival address or station', to.addr || '', 'text', 'placeholder="e.g. Milano Centrale"')}</div>
     <div id="g-p">${f('title', 'Name', it && !JOURNEY.has(it.type) ? (it.title || pl.name) : '', 'text', 'placeholder="e.g. Hotel name, museum, restaurant"')}
       ${f('addr', 'Address', pl.addr || '', 'text', 'placeholder="Street, city"')}
-      <div style="margin:-4px 0 12px"><button class="btn sm" type="button" id="here">${IC.loc}Use where I am now</button> <span class="src" id="heremsg">${hasLL(pl) && !pl.addr ? 'Currently on the map at the place’s own position – type an address to move it.' : ''}</span></div></div>
+      <div id="sugbox" style="margin:-6px 0 10px"></div>
+      <div style="margin:-4px 0 12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center"><button class="btn sm" type="button" id="here">${IC.loc}Use where I am now</button> <button class="btn sm" type="button" id="findloc">${IC.sight}Find location</button> <span class="src" id="heremsg">${hasLL(pl) && !pl.addr ? 'Currently on the map at the place’s own position – type an address to move it.' : ''}</span></div></div>
     <div class="two">${f('date', '<span id="l-date">Date</span>', v.date, 'date', 'required')}${f('time', '<span id="l-time">Time</span>', v.time || '', 'time')}</div>
     <div class="two">${f('endDate', '<span id="l-edate">End date</span>', v.endDate && v.endDate !== v.date ? v.endDate : (v.endDate || ''), 'date')}${f('endTime', '<span id="l-etime">End time</span>', v.endTime || '', 'time')}</div>
     ${it ? '<p class="src" style="margin:-4px 0 12px">Change the date to move this on the calendar – the end, arrival or check-out date moves with it.</p>' : ''}
@@ -664,6 +719,26 @@ function renderForm(id, date) {
   $('#f-date').addEventListener('change', () => { const nd = $('#f-date').value, ed = $('#f-endDate');
     if (nd && lastD && ed.value) ed.value = addDays(ed.value, dayDiff(lastD, nd)); if (nd) lastD = nd; });
   $('#f-addr').addEventListener('input', () => { pinned = null; $('#heremsg').textContent = ''; });
+  let sugList = [], sugTimer = null, asked = false;
+  const needsLoc = () => !JOURNEY.has($('input[name=type]:checked').value) && !$('#f-addr').value.trim() && !pinned && !(it && hasLL(it.place) && $('#f-title').value === (it.title || pl.name));
+  const showSug = async force => {
+    const box = $('#sugbox'), q = $('#f-title').value.trim();
+    if (!force && !needsLoc()) { box.innerHTML = ''; return []; }
+    if (q.length < 3) { if (force) box.innerHTML = '<p class="src" style="margin:4px 0 0">Type the place’s name first.</p>'; return []; }
+    if (!navigator.onLine) { box.innerHTML = '<p class="src" style="margin:4px 0 0">Location suggestions need a connection – you can add the address later.</p>'; return []; }
+    box.innerHTML = '<p class="src" style="margin:4px 0 0">Looking up locations…</p>';
+    const d = $('#f-date').value || v.date; sugList = await suggestPlaces(q, d);
+    if (q !== $('#f-title').value.trim()) return sugList;
+    box.innerHTML = sugHTML(sugList, cityOnDate(d));
+    $$('[data-sug]', box).forEach(b => b.addEventListener('click', () => {
+      const p = sugList[+b.dataset.sug]; pinned = {lat: p.lat, lon: p.lon, wiki: p.wiki};
+      $('#f-addr').value = p.addr || p.name; box.innerHTML = ''; $('#heremsg').textContent = `Location set: ${p.name}`; $('#ferr').textContent = '';
+    }));
+    return sugList;
+  };
+  $('#f-title').addEventListener('input', () => { clearTimeout(sugTimer); asked = false; sugTimer = setTimeout(() => showSug(false), 700); });
+  $('#findloc').addEventListener('click', () => showSug(true));
+  if (it && !JOURNEY.has(it.type) && !hasLL(it.place)) showSug(false);
   $('#here').addEventListener('click', async () => {
     $('#heremsg').textContent = 'Finding you…'; await locate(true);
     if (!S.pos) { $('#heremsg').textContent = 'Location unavailable – allow location for this app in Settings.'; return; }
@@ -679,6 +754,10 @@ function renderForm(id, date) {
     if (!J && !fd.title) { $('#ferr').textContent = 'Please give it a name.'; return; }
     if (t === 'stay' && (!fd.endDate || fd.endDate <= fd.date)) { $('#ferr').textContent = 'Check-out date must be after check-in.'; return; }
     if (fd.endDate && fd.endDate < fd.date) { $('#ferr').textContent = J ? 'Arrival date is before the departure date.' : 'End date is before the start date.'; return; }
+    if (!J && needsLoc() && navigator.onLine && !asked) {
+      asked = true; const l = await showSug(false);
+      if (l.length) { $('#ferr').textContent = 'No location yet – pick a suggestion above, or tap Save again to save without one.'; $('#sugbox').scrollIntoView({block: 'center'}); return; }
+    }
     $('#ferr').textContent = navigator.onLine ? 'Saving and finding the location…' : 'Saving…';
     const n = {id: it ? it.id : 'u' + Date.now().toString(36), type: t, date: fd.date, time: fd.time, endDate: fd.endDate || fd.date, endTime: fd.endTime, tz: fd.tz,
       conf: fd.conf, phone: fd.phone, website: fd.website, notes: fd.notes, details: it ? it.details : undefined, terminal: it ? it.terminal : undefined, airline: it ? it.airline : undefined, operator: it ? it.operator : undefined, user: true};
@@ -691,7 +770,8 @@ function renderForm(id, date) {
       o.name = isCode && o.name && o.code === name.trim() ? o.name : name; o.addr = addr;
       const changed = !old || (old.addr || '') !== addr || (old.code || old.name || '') !== name;
       if ((old && (old.code || old.name || '') !== name) || !old) { delete o.wiki; delete o.osm; }
-      if (pin && addr === pin.addr) { o.lat = pin.lat; o.lon = pin.lon; return o; }
+      if (pin && addr === pin.addr) { o.lat = pin.lat; o.lon = pin.lon; if (pin.wiki) o.wiki = pin.wiki; return o; }
+      if (!addr && usePin && changed) { const c = cityOnDate(fd.date); const g = await geocode(c ? `${name}, ${c.name}` : name); if (g && (!c || hav(g, c) < 60)) { o.lat = g.lat; o.lon = g.lon; } else { delete o.lat; delete o.lon; } return o; }
       if (changed || !hasLL(old)) { const g = await geocode(addr || (isCode ? name + ' airport' : name)); if (g) { o.lat = g.lat; o.lon = g.lon; } else if (changed) { delete o.lat; delete o.lon; } }
       return o;
     };

@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.8.0';
+const VERSION = '1.8.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -405,25 +405,46 @@ function scrollToDay(d, instant) {
 const syncText = () => (S.syncing ? 'Updating live info…' : `Live info updated ${ago(S.prefs.lastSync)}${navigator.onLine ? '' : ' · offline'}`) + (S.tok ? ' · ' + shText() : '');
 
 /* ---------- day page ---------- */
-/* Order untimed stops: nearest-neighbour from A, improved by 2-opt, finishing at B. Unlocated stops go last in original order. */
-function routeStops(items, A, B) {
+/* Order a day's stops. Timed stops are fixed anchors (in time order); untimed stops are slotted before/between/after them to
+   minimise travel, idle waiting and lateness, starting from A (last night's stay) and ending at B (tonight's stay). */
+function orderDay(timed, stops, A, B) {
+  const toMin = t => { const m = /^(\d{1,2}):(\d{2})/.exec(t || ''); return m ? +m[1] * 60 + +m[2] : null; };
   const pt = it => { const p = placeOf(it); return hasLL(p) ? p : null; };
-  const loc = items.filter(pt), rest = items.filter(it => !pt(it));
-  if (loc.length < 2) return loc.concat(rest);
-  const dist = (a, b) => hav(a, b);
-  let order = [], left = loc.slice(), cur = A || pt(left[0]);
-  if (!A) order.push(left.shift());
-  while (left.length) { let bi = 0, bd = Infinity; left.forEach((it, j) => { const dd = dist(cur, pt(it)); if (dd < bd) { bd = dd; bi = j; } }); const it = left.splice(bi, 1)[0]; order.push(it); cur = pt(it); }
-  const path = o => { const P = (A ? [A] : []).concat(o.map(pt), B ? [B] : []); let t = 0; for (let j = 1; j < P.length; j++) t += dist(P[j - 1], P[j]); return t; };
-  let best = path(order), improved = true, guard = 0;
-  while (improved && guard++ < 50) {
+  const trav = (a, b) => { if (!a || !b) return 10; const d = hav(a, b); return Math.min(d / 5 * 60 + 3, d / 18 * 60 + 10); };
+  const anchors = timed.map(it => { const s0 = toMin(it.time), e0 = toMin(it.endTime); return {it, fixed: true, start: s0, dur: e0 > s0 ? Math.min(e0 - s0, 240) : 90}; });
+  const mov = stops.filter(pt).map(it => ({it, dur: 45})), rest = stops.filter(it => !pt(it));
+  const sim = seq => {
+    let clock = 9 * 60, prev = A, cost = 0;
+    for (const n of seq) {
+      const p = pt(n.it), tr = prev && p ? trav(prev, p) : (prev && !p ? 0 : 0), arr = clock + tr;
+      cost += tr; n.arr = arr;
+      if (n.fixed) { cost += 5 * Math.max(0, arr - n.start - 5) + 0.3 * Math.max(0, n.start - arr); clock = Math.max(arr, n.start) + n.dur; }
+      else clock = arr + n.dur;
+      if (p) prev = p;
+    }
+    if (B && prev) cost += trav(prev, B);
+    return cost;
+  };
+  let seq = anchors.slice();
+  for (const m of mov) { let bi = 0, bc = Infinity; for (let j = 0; j <= seq.length; j++) { const t = seq.slice(0, j).concat(m, seq.slice(j)), c = sim(t); if (c < bc) { bc = c; bi = j; } } seq.splice(bi, 0, m); }
+  let best = sim(seq), improved = true, guard = 0;
+  while (improved && guard++ < 40) {
     improved = false;
-    for (let a = (A ? 0 : 1); a < order.length - 1; a++) for (let b = a + 1; b < order.length; b++) {
-      const t = order.slice(0, a).concat(order.slice(a, b + 1).reverse(), order.slice(b + 1)), c = path(t);
-      if (c + 1e-9 < best) { order = t; best = c; improved = true; }
+    for (const m of mov) {
+      const base = seq.filter(x => x !== m);
+      for (let j = 0; j <= base.length; j++) { const t = base.slice(0, j).concat(m, base.slice(j)), c = sim(t); if (c + 1e-9 < best) { best = c; seq = t; improved = true; } }
+    }
+    for (let a = 0; a < seq.length; a++) for (let b = a + 1; b < seq.length; b++) {
+      const seg = seq.slice(a, b + 1); if (seg.some(x => x.fixed)) continue;
+      const t = seq.slice(0, a).concat(seg.reverse(), seq.slice(b + 1)), c = sim(t); if (c + 1e-9 < best) { best = c; seq = t; improved = true; }
     }
   }
-  return order.concat(rest);
+  sim(seq);
+  const hm = x => { x = Math.round(x / 5) * 5; return `${String(Math.floor(x / 60) % 24).padStart(2, '0')}:${String(x % 60).padStart(2, '0')}`; };
+  let n = 0; const timedOut = [], stopsOut = [];
+  for (const x of seq) { n++; if (x.fixed) timedOut.push({it: x.it, n}); else stopsOut.push({it: x.it, n, est: hm(x.arr)}); }
+  rest.forEach(it => { n++; stopsOut.push({it, n}); });
+  return {timed: timedOut, stops: stopsOut, ordered: seq.length > anchors.length + 1 && !!(A || B)};
 }
 function renderDay(d, hl) {
   clearMaps(); S.lastDay = d;
@@ -433,15 +454,15 @@ function renderDay(d, hl) {
   const night = d === end ? null : nightOf(d);
   const cards = [];
   for (const e of es) { if (e.role !== 'plan') cards.push({i: e.i, role: e.role}); }
-  // numbering: timed stops first (by time), then untimed stops in a short loop from tonight-before's stay back to tonight's stay
+  // numbering follows the day's route: timed stops are fixed points; untimed stops fit before/between/after them
   const timedC = cards.filter(c => c.role === 'start' && !JOURNEY.has(c.i.type) && c.i.type !== 'stay' && c.i.time);
-  timedC.forEach((c, j) => { c.i = {...c.i, n: j + 1}; });
   const stayPt = nd => { const x = nd && nd.kind === 'stay' ? placeOf(nd.i) : null; return hasLL(x) ? x : null; };
   const startPt = stayPt(nightOf(addDays(d, -1))), endPt = stayPt(night);
   const rawStops = plan ? (plan.i.stops || []).map((s, ix) => stopItem(plan.i, s, ix)).concat(plan.extras || []) : [];
-  const routed = routeStops(rawStops, startPt || endPt, endPt || startPt);
-  const stops = routed.map((it, j) => ({i: {...it, n: timedC.length + j + 1}, role: 'stop'}));
-  const routedNote = routed.filter(it => hasLL(placeOf(it))).length > 1 && (startPt || endPt) ? 'Stops are ordered as a short loop from and back to your accommodation (straight-line distances).' : '';
+  const od = orderDay(timedC.map(c => c.i), rawStops, startPt || endPt, endPt || startPt);
+  timedC.forEach((c, j) => { c.i = {...c.i, n: od.timed[j].n}; });
+  const stops = od.stops.map(x => ({i: {...x.it, n: x.n, est: x.est}, role: 'stop'}));
+  const routedNote = od.ordered ? 'Stops are ordered to fit around timed bookings, as a short loop from and back to your accommodation (straight-line distances; times are rough).' : '';
   const planText = plan ? (plan.i.synthetic ? plan.i.text : [plan.i.text, ...(plan.extras || []).filter(x => !nameIn(titleOf(x), plan.i.text || '')).map(x => titleOf(x))].filter(Boolean).join(', ')) : '';
   const all = cards.concat(stops);
   const nav = `<a class="ib" href="#day-${addDays(d, -1)}" aria-label="Previous day" ${d <= start ? 'style="visibility:hidden"' : ''}>${IC.back}</a><a class="ib" href="#day-${addDays(d, 1)}" aria-label="Next day" ${d >= end ? 'style="visibility:hidden"' : ''}>${IC.next}</a>`;
@@ -481,7 +502,7 @@ function beThere(i) {
 }
 function actCard(c, ix, hl) {
   const i = c.i, role = c.role, type = i.type, p = placeOf(i);
-  const when = role === 'arr' || role === 'out' ? i.endTime : i.time;
+  const when = role === 'arr' || role === 'out' ? i.endTime : i.time || (i.est ? '~' + i.est : '');
   const lbl = {start: JOURNEY.has(type) ? 'Dep' : 'Start', arr: 'Arr', in: 'Check in', out: 'Check out', stop: `Stop ${i.n}`}[role] || '';
   const lbl2 = role === 'start' && i.n && !JOURNEY.has(type) ? `Stop ${i.n}` : lbl;
   let sum = '';

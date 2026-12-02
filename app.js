@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -69,7 +69,7 @@ const S = {
   prefs: LS.get('prefs', {auto: true, lastSync: 0, locOK: false}),
   pos: null, lastDay: null, syncing: false, maps: []
 };
-for (const k of ['wiki', 'hours', 'geo', 'wx']) S.cache[k] = S.cache[k] || {};
+for (const k of ['wiki', 'hours', 'geo', 'wx', 'wq']) S.cache[k] = S.cache[k] || {};
 const saveCache = () => LS.set('cache', S.cache), savePrefs = () => LS.set('prefs', S.prefs);
 
 /* ---------- change records: every change is a timestamped record, so phones can merge them (latest change wins) ---------- */
@@ -133,7 +133,7 @@ function rebuild() {
   const hidden = new Set(S.user.hidden || []);
   const gone = new Set([...hidden, ...(S.user.detached || [])]);
   ITEMS = normalise(S.base).filter(i => !hidden.has(i.id)).map(i => S.user.edits[i.id] ? {...i, ...S.user.edits[i.id], id: i.id} : i)
-    .map(i => i.type === 'plan' && i.stops ? {...i, stops: i.stops.map((st, k) => ({...st, k})).filter(st => !gone.has(`${i.id}-${st.k}`))} : i)
+    .map(i => i.type === 'plan' && i.stops ? {...i, stops: i.stops.map((st, k) => ({...st, k: st.k ?? k})).filter(st => !gone.has(`${i.id}-${st.k}`))} : i)
     .concat((S.user.added || []).filter(i => !hidden.has(i.id)));
 }
 const byId = id => ITEMS.find(i => i.id === id);
@@ -160,16 +160,20 @@ function tripRange() {
   for (const i of ITEMS) { if (i.date && i.date < s) s = i.date; const ed = i.endDate || i.date; if (ed && ed > e) e = ed; }
   return [s, e];
 }
+const looseStop = i => i.type === 'sight' && !i.time && i.user;
 function entriesFor(d) {
-  const out = [];
+  const out = [], loose = ITEMS.filter(i => i.date === d && looseStop(i));
+  let plan = null;
   for (const i of ITEMS) {
-    if (i.type === 'plan') { if (i.date === d) out.push({i, role: 'plan', t: ''}); continue; }
+    if (i.type === 'plan') { if (i.date === d && !plan && ((i.text || '').trim() || (i.stops || []).length || loose.length)) { plan = {i, role: 'plan', t: '', extras: loose}; out.push(plan); } continue; }
+    if (looseStop(i)) continue;
     if (i.date === d) out.push({i, role: i.type === 'stay' ? 'in' : 'start', t: i.time || ''});
     if (i.endDate && i.endDate !== i.date && i.endDate === d) {
       if (i.type === 'stay') out.push({i, role: 'out', t: i.endTime || ''});
       else if (JOURNEY.has(i.type)) out.push({i, role: 'arr', t: i.endTime || ''});
     }
   }
+  if (!plan && loose.length) out.push({i: {id: 'p-' + d, type: 'plan', date: d, text: loose.map(x => titleOf(x)).join(', '), stops: [], synthetic: true}, role: 'plan', t: '', extras: loose});
   const rank = e => e.role === 'plan' ? '' : (e.t || '99:99');
   return out.sort((a, b) => rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0);
 }
@@ -193,7 +197,8 @@ function cityFor(d, prev) {
 }
 function chipInfo(e) {
   const i = e.i, plus = (i.endDate && i.endDate > i.date) ? ` +${dayDiff(i.date, i.endDate)}` : '';
-  if (e.role === 'plan') return {l1: `Sightseeing${i.stops && i.stops.length ? ` · ${i.stops.length} stops` : ''}`, l2: i.text};
+  if (e.role === 'plan') { const n = (i.stops || []).length + (e.extras || []).length;
+    return {l1: `Sightseeing${n ? ` · ${n} stop${n === 1 ? '' : 's'}` : ''}`, l2: [i.synthetic ? '' : i.text, ...(i.synthetic ? (e.extras || []).map(x => titleOf(x)) : (e.extras || []).filter(x => !nameIn(titleOf(x), i.text || '')).map(x => titleOf(x)))].filter(Boolean).join(', ')}; }
   if (JOURNEY.has(i.type)) {
     if (e.role === 'arr') return {l1: `Arrive ${shortName(i.to)}`, l2: `<span class="tm">Arr ${esc(i.endTime)}</span> · ${esc(i.number || TYPES[i.type])} from ${esc(shortName(i.from))}`, raw: true};
     return {l1: titleOf(i), l2: `<span class="tm">Dep ${esc(i.time)}</span>${i.endTime ? ` · <span class="tm">Arr ${esc(i.endTime)}${plus}</span>` : ''}${i.terminal ? ' · ' + esc(i.terminal) : ''}`, raw: true};
@@ -374,7 +379,7 @@ function renderHome() {
     const night = d === end ? null : nightOf(d);
     const nightHTML = d === end ? '' : night ? (night.kind === 'stay' ? `<span class="night">Night: ${esc(titleOf(night.i))}</span>` : `<span class="night">Overnight on ${esc(night.i.number || TYPES[night.i.type])}</span>`) : `<span class="night gap">No accommodation booked</span>`;
     const chips = entriesFor(d).map(e => { const c = chipInfo(e); const type = e.role === 'plan' ? 'sight' : e.i.type;
-      return `<a class="chip ${tcls(type)}" href="#day-${d}~${encodeURIComponent(e.i.id)}"><div class="l1">${IC[type] || IC.other}<span>${esc(c.l1)}</span>${e.role === 'plan' ? (e.i.stops || []).map(st => docBadge(e.i.id + '-' + st.k)).join('') : docBadge(e.i.id)}</div>${c.l2 ? `<div class="l2">${c.raw ? c.l2 : esc(c.l2)}</div>` : ''}</a>`; }).join('');
+      return `<a class="chip ${tcls(type)}" href="#day-${d}~${encodeURIComponent(e.i.id)}"><div class="l1">${IC[type] || IC.other}<span>${esc(c.l1)}</span>${e.role === 'plan' ? (e.i.stops || []).map(st => docBadge(e.i.id + '-' + st.k)).join('') + (e.extras || []).map(x => docBadge(x.id)).join('') : docBadge(e.i.id)}</div>${c.l2 ? `<div class="l2">${c.raw ? c.l2 : esc(c.l2)}</div>` : ''}</a>`; }).join('');
     html += `<div class="dayrow${d === t ? ' today' : ''}" id="d-${d}" data-day="${d}" role="link" tabindex="0" aria-label="${esc(fmtDL(d))}"><div class="dnum"><div class="w">${WD[p.wd]}</div><div class="n">${p.d}</div><div class="t">Day ${k + 1}</div></div>
       <div><div class="dhead"><span class="city">${esc(city || '—')}</span>${nightHTML}</div>${chips ? `<div class="chips">${chips}</div>` : '<div class="empty">Free day – tap to add plans</div>'}</div></div>`;
   }
@@ -408,7 +413,9 @@ function renderDay(d, hl) {
   const night = d === end ? null : nightOf(d);
   const cards = [];
   for (const e of es) { if (e.role !== 'plan') cards.push({i: e.i, role: e.role}); }
-  const stops = plan ? (plan.i.stops || []).map((s, ix) => ({i: stopItem(plan.i, s, ix), role: 'stop'})) : [];
+  const stops = plan ? (plan.i.stops || []).map((s, ix) => ({i: stopItem(plan.i, s, ix), role: 'stop'}))
+    .concat((plan.extras || []).map((x, j) => ({i: {...x, n: (plan.i.stops || []).length + j + 1}, role: 'stop'}))) : [];
+  const planText = plan ? (plan.i.synthetic ? plan.i.text : [plan.i.text, ...(plan.extras || []).filter(x => !nameIn(titleOf(x), plan.i.text || '')).map(x => titleOf(x))].filter(Boolean).join(', ')) : '';
   const all = cards.concat(stops);
   const nav = `<a class="ib" href="#day-${addDays(d, -1)}" aria-label="Previous day" ${d <= start ? 'style="visibility:hidden"' : ''}>${IC.back}</a><a class="ib" href="#day-${addDays(d, 1)}" aria-label="Next day" ${d >= end ? 'style="visibility:hidden"' : ''}>${IC.next}</a>`;
   view().innerHTML = header(fmtDL(d), `${esc(city)} · Day ${k + 1}<div class="wx" id="wx"></div>`, '#', nav) + `<div class="wrap">
@@ -416,7 +423,7 @@ function renderDay(d, hl) {
     ${all.some(c => hasLL(placeOf(c.i))) ? '<div class="dmap" id="dmap" role="img" aria-label="Map of the day"></div>' : ''}
     ${night ? `<div class="night" style="margin:0 2px 10px">${night.kind === 'stay' ? 'Tonight: ' + esc(titleOf(night.i)) : 'Overnight on ' + esc(night.i.number || TYPES[night.i.type])}</div>` : (d === end ? '' : '<div class="note" style="margin:0 0 10px">No accommodation booked for tonight.</div>')}
     ${cards.length ? `<h4 style="margin:4px 2px 8px;color:var(--mute);font-size:13px">Travel, stays & activities</h4><div class="tl">${cards.map((c, ix) => actCard(c, ix, hl)).join('')}</div>` : ''}
-    ${plan ? `<h4 style="margin:16px 2px 8px;color:var(--mute);font-size:13px">Day plan</h4><div class="planbox" id="a-${esc(plan.i.id)}"><b>Plan</b>${esc(plan.i.text)} <a href="#edit-${encodeURIComponent(plan.i.id)}" class="copy">Edit</a></div>
+    ${plan ? `<h4 style="margin:16px 2px 8px;color:var(--mute);font-size:13px">Day plan</h4><div class="planbox" id="a-${esc(plan.i.id)}"><b>Plan</b>${esc(planText)} ${plan.i.synthetic ? '' : `<a href="#edit-${encodeURIComponent(plan.i.id)}" class="copy">Edit</a>`}</div>
       <div class="tl">${stops.map((c, ix) => actCard(c, cards.length + ix, hl && hl === plan.i.id ? null : hl)).join('')}</div>` : ''}
     ${!all.length && !plan ? '<p class="empty" style="font-size:15px">Nothing planned yet.</p>' : ''}
     <div style="margin-top:16px"><a class="btn" href="#add-${d}">${IC.plus}Add to this day</a></div></div>`;
@@ -461,8 +468,8 @@ function actCard(c, ix, hl) {
     ${sum ? `<p class="sum">${sum}</p>` : ''}<p class="sum" data-wiki="${esc(i.id)}"></p>
     ${kt || target ? `<div class="kt">${kt}<span data-hrs="${esc(i.id)}"></span></div>` : ''}${docCount(i.id) ? `<div class="kt">${docBadge(i.id)}<span style="color:var(--mute)">ticket${docCount(i.id) === 1 ? '' : 's'} & docs</span></div>` : ''}
     ${target && target.addr ? `<div class="addr">${esc(target.addr)}</div>` : ''}
-    ${hasLL(target) ? `<div class="tt" data-tt="${ix}"></div>` : ''}
-    ${i.notes && !i.stop ? `<div class="note">${esc(i.notes)}</div>` : ''}</div></a>`;
+    ${hasLL(target) ? `<div class="tt" data-tt="${ix}"></div>` : (!JOURNEY.has(type) && type !== 'stay' ? '<div class="src" style="margin-top:6px">No map position yet – tap to choose one</div>' : '')}
+    ${i.notes && !i.stop ? (i.user ? `<p class="sum">${esc(i.notes)}</p>` : `<div class="note">${esc(i.notes)}</div>`) : ''}</div></a>`;
 }
 function dayMap(all) {
   const el = $('#dmap'); if (!el || !window.L) return;
@@ -479,7 +486,8 @@ async function dayEnrich(d, all, city) {
   weather(city, d).then(w => { const el = $('#wx'); if (el && w) el.textContent = w; });
   for (const c of all) {
     const i = c.i, p = c.role === 'arr' ? i.to : placeOf(i);
-    const w = p && p.wiki ? await wiki(p.wiki) : null;
+    const wt = p ? await wikiGuess(i, p).catch(() => null) : null;
+    const w = wt ? await wiki(wt) : null;
     const wel = document.querySelector(`[data-wiki="${CSS.escape(i.id)}"]`);
     if (wel && w && w.extract && (i.type === 'sight' || i.type === 'event')) wel.textContent = w.extract.split(/(?<=\.)\s/)[0];
     if (p && hasLL(p) && !JOURNEY.has(i.type) && i.type !== 'stay') {
@@ -568,6 +576,10 @@ function renderAct(id) {
   const del = $('#del'); if (del) del.addEventListener('click', () => { if (!confirm('Delete this from the plans on this phone?')) return; delItem(i.id); location.hash = '#day-' + i.date; });
   const lb = $('#locbtn'); if (lb) lb.addEventListener('click', async () => { lb.lastChild.textContent = 'Locating…'; await locate(true); if (!S.pos) toast('Location unavailable – allow it in Settings › Privacy › Location'); actRoute(i, p); lb.lastChild.textContent = 'Refresh'; });
   bindDocs(i.id, () => refreshDocs(i.id));
+  if (i.type === 'sight' && live('added:' + i.id) && planSegments(i.title).length > 1 && $('.hero .in')) {
+    const b = document.createElement('button'); b.className = 'btn sm'; b.style.marginTop = '8px';
+    b.textContent = `Split into ${planSegments(i.title).length} separate stops`; b.addEventListener('click', () => splitItem(i)); $('.hero .in').append(b);
+  }
   if (p && !hasLL(p) && !JOURNEY.has(i.type) && $('#actsug')) {
     const box = $('#actsug'), q = (p.addr && !/TBC/i.test(p.addr) ? p.addr : '') || titleOf(i);
     if (!navigator.onLine) box.innerHTML = '<p class="src">No map position yet – suggestions load when you’re online, or add the address with Edit.</p>';
@@ -581,7 +593,7 @@ function renderAct(id) {
   if (hasLL(p)) { actMap(i, p); (S.prefs.locOK ? locate(false) : Promise.resolve()).then(() => actRoute(i, p)); }
 }
 async function actEnrich(i, p) {
-  const title = (p && p.wiki) || (i.type === 'flight' ? null : null);
+  const title = p ? await wikiGuess(i, p).catch(() => null) : null;
   const w = title ? await wiki(title) : null;
   if (w && w.extract && $('#wikitext')) {
     $('#wikitext').textContent = w.extract;
@@ -632,7 +644,10 @@ async function actRoute(i, p) {
 function cityOnDate(date) {
   const [start] = tripRange(); let prev = '';
   for (let d = start; d < date; d = addDays(d, 1)) prev = cityFor(d, prev).split(' → ').pop();
-  const name = (cityFor(date, prev) || prev).split(' → ').pop(), c = CITIES.find(x => x[0] === name);
+  const chain = (cityFor(date, prev) || prev).split(' → ');
+  // on a travel day, use the city she's in for most of the day: where she leaves from if travel starts in the afternoon or later
+  const js = ITEMS.filter(i => JOURNEY.has(i.type) && i.date === date);
+  const name = chain.length > 1 && js.length && js.every(j => (j.time || '') >= '14:00') ? chain[0] : chain[chain.length - 1], c = CITIES.find(x => x[0] === name);
   return c ? {name, lat: c[1], lon: c[2]} : null;
 }
 const SUG = {};
@@ -670,6 +685,87 @@ async function placeItem(i, sug) {
   else if (i.stop) { const {stop, n, planId, ...rest} = i; setRec('detached:' + i.id, true); setRec('added:' + i.id, {...rest, place, user: true}); }
   else setRec('edit:' + i.id, {...(S.user.edits[i.id] || {}), place});
   commit();
+}
+
+
+/* ---------- day plan text <-> map stops ---------- */
+const norm = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const GENERIC = new Set('the of de la le les di del della dei des and st ste saint sainte san santa santo square street museum musee museo museu gallery galleria hill park market mercato mercat basilica cathedral church chiesa palace palazzo palais piazza place plaza placa rue via viale gardens garden jardin bridge ponte pont tower torre temple ancient roman national old new city centre center quarter area walk tour'.split(' '));
+const sigWords = s => norm(String(s || '').replace(/\(.*?\)/g, '')).split(' ').filter(w => w.length > 2 && !GENERIC.has(w));
+function nameIn(name, text) {
+  const t = ' ' + norm(text) + ' ', n = norm(String(name || '').replace(/\(.*?\)/g, ''));
+  if (n && t.includes(' ' + n + ' ')) return true;
+  const w = sigWords(name); if (!w.length) return false;
+  return w.filter(x => t.includes(' ' + x + ' ')).length >= Math.ceil(w.length / 2);
+}
+const overlap = (a, b) => { const B = ' ' + norm(b) + ' '; return sigWords(a).some(w => B.includes(' ' + w + ' ')); };
+function planSegments(text) {
+  return String(text || '').replace(/\(([^)]*)\)/g, ', $1, ').split(/[,;.\n]|\s&\s|\s\+\s|\band\b|\bthen\b|\bor\b/i)
+    .map(x => x.replace(/^\s*((early|late)\s+)?(morning|afternoon|evening|night|lunch|dinner|breakfast|later|afternoon\/evening|day trip)\s*(to\s+)?:?\s*/i, '')
+      .replace(/^\s*(optional|maybe|possibly)\s+/i, '')
+      .replace(/^\s*(wander|walk|stroll|visit|explore|cross|go|head|return|take|see|ride|climb|lunch|dinner|coffee)\b(\s+(the\s+streets\s+)?(around|along|through|up|down|to|in|at|over|into|on))*(\s+the)?\s+/i, '')
+      .replace(/\b(for lunch|for dinner|after dark|for sunset)\b/gi, '').replace(/\s+/g, ' ').trim())
+    .filter(x => x.length > 2 && sigWords(x).length);
+}
+const hashStr = s => { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h; };
+async function resolveStop(seg, date) {
+  const list = await suggestPlaces(seg, date);
+  const hit = list.find(p => p.wiki && overlap(seg, p.name)) || list.find(p => overlap(seg, p.name));
+  return hit ? {name: seg.charAt(0).toUpperCase() + seg.slice(1), lat: hit.lat, lon: hit.lon, wiki: hit.wiki || null, addr: hit.src.includes('OpenStreetMap') ? hit.addr : ''} : null;
+}
+let resolving = false;
+async function resolvePlan(id) {
+  const e = S.user.edits[id], plan = byId(id);
+  if (!plan || !e || typeof e.text !== 'string' || e.stopsText === e.text) return false;
+  const base = ((normalise(S.base).find(x => x.id === id) || {}).stops || []).map((st, k) => ({...st, k}));
+  const keep = base.filter(st => nameIn(st.name, e.text));
+  const prev = (e.stops || []).filter(st => st.k >= 1000 && nameIn(st.name, e.text));
+  const found = [...keep, ...prev]; let complete = true;
+  const booked = ITEMS.filter(x => x.date === plan.date && x.type !== 'plan' && !JOURNEY.has(x.type) && x.type !== 'stay' && !looseStop(x)).map(x => titleOf(x));
+  for (const seg of planSegments(e.text)) {
+    if (found.some(st => nameIn(st.name, seg) || nameIn(seg, st.name))) continue;
+    if (booked.some(b => nameIn(b, seg) || nameIn(seg, b))) continue;
+    if (!navigator.onLine) { complete = false; break; }
+    const r = await resolveStop(seg, plan.date).catch(() => { complete = false; return null; });
+    if (r) found.push({...r, k: 1000 + hashStr(norm(seg)) % 1e6});
+    await new Promise(z => setTimeout(z, 1100));
+  }
+  const T = ' ' + norm(e.text) + ' ', pos = st => { const w = [norm(st.name), ...sigWords(st.name)].map(x => T.indexOf(' ' + x + ' ')).filter(x => x >= 0); return w.length ? Math.min(...w) : 1e9; };
+  found.sort((a, b) => pos(a) - pos(b));
+  const cur = S.user.edits[id] || {};
+  if (JSON.stringify(cur.stops || null) === JSON.stringify(found) && (!complete || cur.stopsText === e.text)) return false;
+  setRec('edit:' + id, {...cur, stops: found, ...(complete ? {stopsText: e.text} : {})}); commit(); return true;
+}
+async function resolveAll() {
+  if (resolving || !S.base) return; resolving = true; let ch = false;
+  try { for (const p of ITEMS.filter(x => x.type === 'plan' && S.user.edits[x.id] && typeof S.user.edits[x.id].text === 'string')) if (await resolvePlan(p.id)) ch = true; }
+  finally { resolving = false; }
+  if (ch && !/^#(add|edit)/.test(location.hash)) { const y = window.scrollY; route(); requestAnimationFrame(() => window.scrollTo(0, y)); }
+}
+async function wikiGuess(i, p) {
+  if (p.wiki) return p.wiki;
+  if (!(i.type === 'sight' || i.type === 'event') || !i.user) return null;
+  const nm = p.name || i.title, key = norm(nm) + '|' + i.date.slice(0, 7);
+  if (key in S.cache.wq) return S.cache.wq[key];
+  if (!navigator.onLine) return null;
+  const list = await suggestPlaces(nm, i.date);
+  const hit = list.find(x => x.wiki && (!hasLL(p) || hav(x, p) < 3) && overlap(nm, x.name));
+  S.cache.wq[key] = hit ? hit.wiki : null; saveCache(); return S.cache.wq[key];
+}
+async function splitItem(i) {
+  const parts = planSegments(i.title); if (parts.length < 2) return;
+  toast('Splitting and finding each place…');
+  const ids = [];
+  for (const part of parts) {
+    const id = 'u' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+    const r = navigator.onLine ? await resolveStop(part, i.date).catch(() => null) : null;
+    setRec('added:' + id, {id, type: 'sight', date: i.date, time: '', endDate: i.date, endTime: '', user: true, title: part.charAt(0).toUpperCase() + part.slice(1),
+      place: r ? {name: part, addr: r.addr || '', lat: r.lat, lon: r.lon, ...(r.wiki ? {wiki: r.wiki} : {})} : {name: part, addr: ''}});
+    ids.push(id); if (navigator.onLine) await new Promise(z => setTimeout(z, 1100));
+  }
+  for (const l of linksOf(i.id)) setRec('link:' + l.id, {...l, itemId: ids[0]});
+  for (const f of filesOf(i.id)) setRec('file:' + f.id, {...f, itemId: ids[0]});
+  setRec('added:' + i.id, null); commit(); S.lastDay = i.date; location.hash = '#day-' + i.date;
 }
 
 /* ---------- add / edit ---------- */
@@ -799,12 +895,13 @@ function renderPlanForm(it) {
     <div class="f"><label for="pc1">City</label><input id="pc1" name="city" value="${esc(it.city || '')}"></div></div>
     <p class="src" style="margin:-4px 0 12px">Changing the date moves the whole plan and its stops. To move one stop, open it and tap Edit.</p>
     <div class="f"><label for="pt1">Plan</label><textarea id="pt1" name="text" style="min-height:160px">${esc(it.text || '')}</textarea></div>
-    <p class="src">The stops on the map come from the original itinerary. To add a new place with a map and directions, use Add › Sightseeing.</p>
+    <p class="src">Separate places with commas. Places named in the plan are found and put on the map as stops; places you remove from the text are taken off the map.</p>
     <div class="links"><button class="btn pri" type="submit" style="flex:1">Save</button></div></form>`;
   $('#pf').addEventListener('submit', e => { e.preventDefault(); const fd = Object.fromEntries(new FormData(e.target).entries());
     if (fd.date !== it.date && ITEMS.some(x => x.type === 'plan' && x.date === fd.date && x.id !== it.id)) { toast(`${fmtD(fd.date)} already has a day plan – move single stops instead`); return; }
     setRec('edit:' + it.id, {...(S.user.edits[it.id] || {}), city: fd.city, text: fd.text, date: fd.date || it.date}); commit();
-    S.lastDay = fd.date; toast(fd.date !== it.date ? `Moved to ${fmtD(fd.date)}` : 'Saved'); location.hash = '#day-' + fd.date; });
+    S.lastDay = fd.date; toast(fd.date !== it.date ? `Moved to ${fmtD(fd.date)}` : navigator.onLine ? 'Saved – updating the map stops…' : 'Saved – map stops update when online'); location.hash = '#day-' + fd.date;
+    resolvePlan(it.id).then(ch => { if (ch && location.hash.startsWith('#day-' + fd.date)) route(); }); });
 }
 
 /* ---------- tickets & documents ---------- */
@@ -1064,7 +1161,7 @@ async function shareSync() {
     S.sh.err = e.status === 401 || e.status === 403 ? 'The sync token was refused – reconnect it in Settings.' : 'Couldn’t reach the sync server – will retry.';
   } finally {
     S.sh.busy = false; shStatus();
-    if (changed) refreshView();
+    if (changed) { refreshView(); setTimeout(resolveAll, 1500); }
     if (S.sh.again) { S.sh.again = false; shareSoon(800); }
   }
 }
@@ -1181,7 +1278,7 @@ window.addEventListener('online', () => { shareSoon(500); if (S.base && S.prefs.
 window.addEventListener('offline', () => { const s = $('#syncline'); if (s) s.textContent = syncText(); });
 if (S.base) rebuild();
 route();
-if (S.base) shareSoon(1000);
+if (S.base) { shareSoon(1000); setTimeout(resolveAll, 4000); }
 if (S.base && S.prefs.auto && Date.now() - S.prefs.lastSync > 6 * 3600e3) setTimeout(() => sync(false), 1500);
 if ('serviceWorker' in navigator && location.protocol === 'https:' || location.hostname === 'localhost') navigator.serviceWorker && navigator.serviceWorker.register('sw.js').catch(() => {});
 }

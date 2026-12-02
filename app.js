@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -405,6 +405,26 @@ function scrollToDay(d, instant) {
 const syncText = () => (S.syncing ? 'Updating live info…' : `Live info updated ${ago(S.prefs.lastSync)}${navigator.onLine ? '' : ' · offline'}`) + (S.tok ? ' · ' + shText() : '');
 
 /* ---------- day page ---------- */
+/* Order untimed stops: nearest-neighbour from A, improved by 2-opt, finishing at B. Unlocated stops go last in original order. */
+function routeStops(items, A, B) {
+  const pt = it => { const p = placeOf(it); return hasLL(p) ? p : null; };
+  const loc = items.filter(pt), rest = items.filter(it => !pt(it));
+  if (loc.length < 2) return loc.concat(rest);
+  const dist = (a, b) => hav(a, b);
+  let order = [], left = loc.slice(), cur = A || pt(left[0]);
+  if (!A) order.push(left.shift());
+  while (left.length) { let bi = 0, bd = Infinity; left.forEach((it, j) => { const dd = dist(cur, pt(it)); if (dd < bd) { bd = dd; bi = j; } }); const it = left.splice(bi, 1)[0]; order.push(it); cur = pt(it); }
+  const path = o => { const P = (A ? [A] : []).concat(o.map(pt), B ? [B] : []); let t = 0; for (let j = 1; j < P.length; j++) t += dist(P[j - 1], P[j]); return t; };
+  let best = path(order), improved = true, guard = 0;
+  while (improved && guard++ < 50) {
+    improved = false;
+    for (let a = (A ? 0 : 1); a < order.length - 1; a++) for (let b = a + 1; b < order.length; b++) {
+      const t = order.slice(0, a).concat(order.slice(a, b + 1).reverse(), order.slice(b + 1)), c = path(t);
+      if (c + 1e-9 < best) { order = t; best = c; improved = true; }
+    }
+  }
+  return order.concat(rest);
+}
 function renderDay(d, hl) {
   clearMaps(); S.lastDay = d;
   const [start, end] = tripRange(); const k = dayDiff(start, d);
@@ -413,8 +433,15 @@ function renderDay(d, hl) {
   const night = d === end ? null : nightOf(d);
   const cards = [];
   for (const e of es) { if (e.role !== 'plan') cards.push({i: e.i, role: e.role}); }
-  const stops = plan ? (plan.i.stops || []).map((s, ix) => ({i: stopItem(plan.i, s, ix), role: 'stop'}))
-    .concat((plan.extras || []).map((x, j) => ({i: {...x, n: (plan.i.stops || []).length + j + 1}, role: 'stop'}))) : [];
+  // numbering: timed stops first (by time), then untimed stops in a short loop from tonight-before's stay back to tonight's stay
+  const timedC = cards.filter(c => c.role === 'start' && !JOURNEY.has(c.i.type) && c.i.type !== 'stay' && c.i.time);
+  timedC.forEach((c, j) => { c.i = {...c.i, n: j + 1}; });
+  const stayPt = nd => { const x = nd && nd.kind === 'stay' ? placeOf(nd.i) : null; return hasLL(x) ? x : null; };
+  const startPt = stayPt(nightOf(addDays(d, -1))), endPt = stayPt(night);
+  const rawStops = plan ? (plan.i.stops || []).map((s, ix) => stopItem(plan.i, s, ix)).concat(plan.extras || []) : [];
+  const routed = routeStops(rawStops, startPt || endPt, endPt || startPt);
+  const stops = routed.map((it, j) => ({i: {...it, n: timedC.length + j + 1}, role: 'stop'}));
+  const routedNote = routed.filter(it => hasLL(placeOf(it))).length > 1 && (startPt || endPt) ? 'Stops are ordered as a short loop from and back to your accommodation (straight-line distances).' : '';
   const planText = plan ? (plan.i.synthetic ? plan.i.text : [plan.i.text, ...(plan.extras || []).filter(x => !nameIn(titleOf(x), plan.i.text || '')).map(x => titleOf(x))].filter(Boolean).join(', ')) : '';
   const all = cards.concat(stops);
   const nav = `<a class="ib" href="#day-${addDays(d, -1)}" aria-label="Previous day" ${d <= start ? 'style="visibility:hidden"' : ''}>${IC.back}</a><a class="ib" href="#day-${addDays(d, 1)}" aria-label="Next day" ${d >= end ? 'style="visibility:hidden"' : ''}>${IC.next}</a>`;
@@ -424,7 +451,7 @@ function renderDay(d, hl) {
     ${night ? `<div class="night" style="margin:0 2px 10px">${night.kind === 'stay' ? 'Tonight: ' + esc(titleOf(night.i)) : 'Overnight on ' + esc(night.i.number || TYPES[night.i.type])}</div>` : (d === end ? '' : '<div class="note" style="margin:0 0 10px">No accommodation booked for tonight.</div>')}
     ${cards.length ? `<h4 style="margin:4px 2px 8px;color:var(--mute);font-size:13px">Travel, stays & activities</h4><div class="tl">${cards.map((c, ix) => actCard(c, ix, hl)).join('')}</div>` : ''}
     ${plan ? `<h4 style="margin:16px 2px 8px;color:var(--mute);font-size:13px">Day plan</h4><div class="planbox" id="a-${esc(plan.i.id)}"><b>Plan</b>${esc(planText)} ${plan.i.synthetic ? '' : `<a href="#edit-${encodeURIComponent(plan.i.id)}" class="copy">Edit</a>`}</div>
-      <div class="tl">${stops.map((c, ix) => actCard(c, cards.length + ix, hl && hl === plan.i.id ? null : hl)).join('')}</div>` : ''}
+      ${routedNote ? `<p class="src" style="margin:0 2px 8px">${routedNote}</p>` : ''}<div class="tl">${stops.map((c, ix) => actCard(c, cards.length + ix, hl && hl === plan.i.id ? null : hl)).join('')}</div>` : ''}
     ${!all.length && !plan ? '<p class="empty" style="font-size:15px">Nothing planned yet.</p>' : ''}
     <div style="margin-top:16px"><a class="btn" href="#add-${d}">${IC.plus}Add to this day</a></div></div>`;
   $('#locbtn').addEventListener('click', async () => { $('#locmsg').textContent = 'Finding you…'; await locate(true); if (!S.pos) { $('#locmsg').textContent = 'Location unavailable – allow location for this app in Settings.'; return; } dayTimes(all); });
@@ -456,6 +483,7 @@ function actCard(c, ix, hl) {
   const i = c.i, role = c.role, type = i.type, p = placeOf(i);
   const when = role === 'arr' || role === 'out' ? i.endTime : i.time;
   const lbl = {start: JOURNEY.has(type) ? 'Dep' : 'Start', arr: 'Arr', in: 'Check in', out: 'Check out', stop: `Stop ${i.n}`}[role] || '';
+  const lbl2 = role === 'start' && i.n && !JOURNEY.has(type) ? `Stop ${i.n}` : lbl;
   let sum = '';
   if (JOURNEY.has(type)) sum = `${esc((i.from || {}).name)} → ${esc((i.to || {}).name)}`;
   else if (type === 'stay') { const n = dayDiff(i.date, i.endDate || i.date); sum = role === 'out' ? 'Checking out today' : `${n} night${n === 1 ? '' : 's'} · until ${esc(fmtD(i.endDate))}`; }
@@ -463,7 +491,7 @@ function actCard(c, ix, hl) {
   const kt = keyTimes(i, role).map(([k, v]) => `<span><b>${esc(k)}</b>${esc(v)}</span>`).join('');
   const target = role === 'arr' ? i.to : p;
   return `<a class="act ${tcls(type)}${hl && hl === (i.planId || i.id) && !i.stop ? ' hl' : ''}" id="a-${esc(i.id)}" href="#act-${encodeURIComponent(i.id)}">
-    <div class="when">${when ? esc(when) : '<span style="color:var(--mute)">·</span>'}<small>${esc(lbl)}</small></div>
+    <div class="when">${when ? esc(when) : '<span style="color:var(--mute)">·</span>'}<small>${esc(lbl2)}</small></div>
     <div><h3>${IC[type] || IC.other}<span>${esc(role === 'arr' ? 'Arrive ' + shortName(i.to) : titleOf(i))}</span></h3>
     ${sum ? `<p class="sum">${sum}</p>` : ''}<p class="sum" data-wiki="${esc(i.id)}"></p>
     ${kt || target ? `<div class="kt">${kt}<span data-hrs="${esc(i.id)}"></span></div>` : ''}${docCount(i.id) ? `<div class="kt">${docBadge(i.id)}<span style="color:var(--mute)">ticket${docCount(i.id) === 1 ? '' : 's'} & docs</span></div>` : ''}
@@ -475,7 +503,7 @@ function dayMap(all) {
   const el = $('#dmap'); if (!el || !window.L) return;
   const map = L.map(el, {zoomControl: false, attributionControl: true, dragging: true, scrollWheelZoom: false}); tiles(map); S.maps.push(map);
   const pts = [];
-  all.forEach((c, ix) => { const t = c.role === 'arr' ? c.i.to : placeOf(c.i); if (hasLL(t)) { pts.push([t.lat, t.lon]); L.marker([t.lat, t.lon], {icon: pin(c.i.type, c.role === 'stop' ? c.i.n : '•')}).addTo(map).on('click', () => location.hash = '#act-' + encodeURIComponent(c.i.id)); } });
+  all.forEach((c, ix) => { const t = c.role === 'arr' ? c.i.to : placeOf(c.i); if (hasLL(t)) { pts.push([t.lat, t.lon]); L.marker([t.lat, t.lon], {icon: pin(c.i.type, c.i.n || '•')}).addTo(map).on('click', () => location.hash = '#act-' + encodeURIComponent(c.i.id)); } });
   // keep the map local: drop far-away points (e.g. departure airports on travel days) if the rest cluster
   const near = pts.filter(p => hav({lat: p[0], lon: p[1]}, {lat: pts[pts.length - 1][0], lon: pts[pts.length - 1][1]}) < 80);
   const use = near.length ? near : pts;

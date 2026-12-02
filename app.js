@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.8.1';
+const VERSION = '1.8.2';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -174,6 +174,14 @@ function entriesFor(d) {
     }
   }
   if (!plan && loose.length) out.push({i: {id: 'p-' + d, type: 'plan', date: d, text: loose.map(x => titleOf(x)).join(', '), stops: [], synthetic: true}, role: 'plan', t: '', extras: loose});
+  // a plan stop (or hand-added untimed stop) that is also booked with a time that day is shown once, as the timed entry
+  const timedNames = out.filter(e => e.role === 'start' && e.t && !JOURNEY.has(e.i.type) && e.i.type !== 'stay' && e.i.type !== 'plan').map(e => titleOf(e.i));
+  const dupOf = nm => timedNames.some(t => norm(nm) === norm(t) || (nameIn(nm, t) && nameIn(t, nm)));
+  const pe = out.find(e => e.role === 'plan');
+  if (pe && timedNames.length) {
+    pe.extras = (pe.extras || []).filter(x => !dupOf(titleOf(x)));
+    if ((pe.i.stops || []).some(st => dupOf(st.name))) pe.i = {...pe.i, stops: pe.i.stops.filter(st => !dupOf(st.name))};
+  }
   const rank = e => e.role === 'plan' ? '' : (e.t || '99:99');
   return out.sort((a, b) => rank(a) < rank(b) ? -1 : rank(a) > rank(b) ? 1 : 0);
 }

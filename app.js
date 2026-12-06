@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.8.2';
+const VERSION = '1.9.0';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -29,6 +29,7 @@ const IC = {
   back: P('M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z'),
   next: P('M8.6 16.6 10 18l6-6-6-6-1.4 1.4 4.6 4.6z'),
   plus: P('M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6z'),
+  cost: P('M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15.9V19h-2v-1.1c-1.5-.3-2.6-1.2-2.8-2.7h1.9c.2.6.8 1 1.9 1 1.1 0 1.7-.5 1.7-1.2 0-.8-.5-1.1-2-1.5-1.8-.5-3.4-1.1-3.4-3 0-1.4 1.1-2.4 2.7-2.7V5h2v1.1c1.4.3 2.4 1.2 2.5 2.6h-1.9c-.1-.7-.7-1-1.6-1-1 0-1.5.4-1.5 1 0 .6.4.9 2 1.4 2.1.6 3.4 1.2 3.4 3.1 0 1.4-1 2.3-2.9 2.7z'),
   gear: P('M19.1 12.9a7 7 0 0 0 0-1.8l2-1.6-2-3.4-2.4 1a7 7 0 0 0-1.5-.9L14.8 3h-4l-.4 2.5a7 7 0 0 0-1.5.9l-2.4-1-2 3.4 2 1.6a7 7 0 0 0 0 1.8l-2 1.6 2 3.4 2.4-1c.5.4 1 .7 1.5.9l.4 2.5h4l.4-2.5c.5-.2 1-.5 1.5-.9l2.4 1 2-3.4zM12.8 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z'),
   loc: P('M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8zm8.9 3A9 9 0 0 0 13 3.1V1h-2v2.1A9 9 0 0 0 3.1 11H1v2h2.1a9 9 0 0 0 7.9 7.9V23h2v-2.1a9 9 0 0 0 7.9-7.9H23v-2zM12 19a7 7 0 1 1 0-14 7 7 0 0 1 0 14z'),
   today: P('M19 4h-1V2h-2v2H8V2H6v2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm0 16H5V10h14zM7 12h5v5H7z')
@@ -87,12 +88,13 @@ if (!S.rec) {
   LS.set('rec', S.rec); LS.set('upq', up); if (Object.keys(S.rec).length) LS.set('dirty', Date.now());
 }
 function deriveUser() {
-  const u = {added: [], edits: {}, hidden: [], detached: [], links: {}}, fidx = {};
+  const u = {added: [], edits: {}, hidden: [], detached: [], links: {}, costs: {}, days: {}, cfg: {}}, fidx = {};
   for (const [k, r] of Object.entries(S.rec).sort((a, b) => a[1].t - b[1].t)) {
     if (!r || r.v == null || r.v === false) continue;
     const c = k.indexOf(':'), kind = k.slice(0, c), id = k.slice(c + 1);
     if (kind === 'added') u.added.push(r.v); else if (kind === 'edit') u.edits[id] = r.v; else if (kind === 'hidden') u.hidden.push(id);
     else if (kind === 'detached') u.detached.push(id);
+    else if (kind === 'cost') u.costs[id] = r.v; else if (kind === 'day') u.days[id] = r.v; else if (kind === 'cfg') u.cfg[id] = r.v;
     else if (kind === 'link') (u.links[r.v.itemId] = u.links[r.v.itemId] || []).push(r.v);
     else if (kind === 'file') (fidx[r.v.itemId] = fidx[r.v.itemId] || []).push(r.v);
   }
@@ -393,7 +395,7 @@ function renderHome() {
   }
   const legend = Object.keys(TYPES).filter(k => k !== 'other').map(k => `<span><i style="background:var(--${k})"></i>${TYPES[k]}</span>`).join('');
   view().innerHTML = header(S.base.trip.title, `${fmtD(start)} – ${fmtD(end)} ${dp(end).y} · ${status}<br><span class="sync" id="syncline">${syncText()}</span>`, null,
-    `<a class="ib" href="#docs" aria-label="Tickets and documents">${IC.clip}</a><a class="ib" href="#settings" aria-label="Settings and sharing">${IC.gear}</a>`) +
+    `<a class="ib" href="#costs" aria-label="Trip costs">${IC.cost}</a><a class="ib" href="#docs" aria-label="Tickets and documents">${IC.clip}</a><a class="ib" href="#settings" aria-label="Settings and sharing">${IC.gear}</a>`) +
     `<nav class="legs" aria-label="Cities">${legs.filter(l => l.city).map(l => `<button class="leg" data-go="${l.from}"><b>${esc(l.city)}</b><span>${dp(l.from).d} ${MO[dp(l.from).m - 1]}${l.to !== l.from ? '–' + dp(l.to).d + ' ' + MO[dp(l.to).m - 1] : ''}</span></button>`).join('')}</nav>
     <div class="legend">${legend}</div>${html}
     <a class="fab" href="#add">${IC.plus}Add</a>`;
@@ -482,9 +484,11 @@ function renderDay(d, hl) {
     ${plan ? `<h4 style="margin:16px 2px 8px;color:var(--mute);font-size:13px">Day plan</h4><div class="planbox" id="a-${esc(plan.i.id)}"><b>Plan</b>${esc(planText)} ${plan.i.synthetic ? '' : `<a href="#edit-${encodeURIComponent(plan.i.id)}" class="copy">Edit</a>`}</div>
       ${routedNote ? `<p class="src" style="margin:0 2px 8px">${routedNote}</p>` : ''}<div class="tl">${stops.map((c, ix) => actCard(c, cards.length + ix, hl && hl === plan.i.id ? null : hl)).join('')}</div>` : ''}
     ${!all.length && !plan ? '<p class="empty" style="font-size:15px">Nothing planned yet.</p>' : ''}
+    <div style="margin-top:16px">${dayBudget(d)}</div>
     <div style="margin-top:16px"><a class="btn" href="#add-${d}">${IC.plus}Add to this day</a></div></div>`;
   $('#locbtn').addEventListener('click', async () => { $('#locmsg').textContent = 'Finding you…'; await locate(true); if (!S.pos) { $('#locmsg').textContent = 'Location unavailable – allow location for this app in Settings.'; return; } dayTimes(all); });
   if (hl) { const el = document.getElementById('a-' + hl); if (el) requestAnimationFrame(() => el.scrollIntoView({block: 'center'})); else window.scrollTo(0, 0); } else window.scrollTo(0, 0);
+  bindDayBudget(d);
   dayMap(all);
   dayEnrich(d, all, city);
   if (S.prefs.locOK) locate(false).then(() => dayTimes(all)); else dayTimes(all);
@@ -523,7 +527,7 @@ function actCard(c, ix, hl) {
     <div class="when">${when ? esc(when) : '<span style="color:var(--mute)">·</span>'}<small>${esc(lbl2)}</small></div>
     <div><h3>${IC[type] || IC.other}<span>${esc(role === 'arr' ? 'Arrive ' + shortName(i.to) : titleOf(i))}</span></h3>
     ${sum ? `<p class="sum">${sum}</p>` : ''}<p class="sum" data-wiki="${esc(i.id)}"></p>
-    ${kt || target ? `<div class="kt">${kt}<span data-hrs="${esc(i.id)}"></span></div>` : ''}${docCount(i.id) ? `<div class="kt">${docBadge(i.id)}<span style="color:var(--mute)">ticket${docCount(i.id) === 1 ? '' : 's'} & docs</span></div>` : ''}
+    ${kt || target ? `<div class="kt">${kt}${costChip(i.id)}<span data-hrs="${esc(i.id)}"></span></div>` : ''}${docCount(i.id) ? `<div class="kt">${docBadge(i.id)}<span style="color:var(--mute)">ticket${docCount(i.id) === 1 ? '' : 's'} & docs</span></div>` : ''}
     ${target && target.addr ? `<div class="addr">${esc(target.addr)}</div>` : ''}
     ${hasLL(target) ? `<div class="tt" data-tt="${ix}"></div>` : (!JOURNEY.has(type) && type !== 'stay' ? '<div class="src" style="margin-top:6px">No map position yet – tap to choose one</div>' : '')}
     ${i.notes && !i.stop ? (i.user ? `<p class="sum">${esc(i.notes)}</p>` : `<div class="note">${esc(i.notes)}</div>`) : ''}</div></a>`;
@@ -622,6 +626,7 @@ function renderAct(id) {
       <a class="btn" href="${esc(amaps(p))}" target="_blank" rel="noopener">Apple Maps</a>
       ${hasLL(p) ? `<a class="btn" href="${esc(uber(p))}" target="_blank" rel="noopener">${IC.car}Uber</a>` : ''}
       <button class="btn" id="locbtn">${IC.loc}${S.pos ? 'Refresh' : 'My location'}</button></div></div>` : ''}
+    ${costSection(i)}
     ${docsSection(i.id)}
     ${extra.length ? `<div class="sec"><h4>Booking details</h4>${kv(extra)}</div>` : ''}
     ${i.website || i.phone ? `<div class="sec"><h4>Contact</h4><div class="links" style="margin-top:0">${safeUrl(i.website) ? `<a class="btn" href="${esc(i.website)}" target="_blank" rel="noopener">Website</a>` : ''}${i.phone ? `<a class="btn" href="tel:${esc(i.phone.replace(/[^\d+]/g, ''))}">Call ${esc(i.phone)}</a>` : ''}</div></div>` : ''}
@@ -632,7 +637,7 @@ function renderAct(id) {
   $$('[data-copy]').forEach(b => b.addEventListener('click', async ev => { ev.preventDefault(); try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast(b.dataset.copy); } }));
   const del = $('#del'); if (del) del.addEventListener('click', () => { if (!confirm('Delete this from the plans on this phone?')) return; delItem(i.id); location.hash = '#day-' + i.date; });
   const lb = $('#locbtn'); if (lb) lb.addEventListener('click', async () => { lb.lastChild.textContent = 'Locating…'; await locate(true); if (!S.pos) toast('Location unavailable – allow it in Settings › Privacy › Location'); actRoute(i, p); lb.lastChild.textContent = 'Refresh'; });
-  bindDocs(i.id, () => refreshDocs(i.id));
+  bindDocs(i.id, () => refreshDocs(i.id)); bindCost(i);
   if (i.type === 'sight' && live('added:' + i.id) && planSegments(i.title).length > 1 && $('.hero .in')) {
     const b = document.createElement('button'); b.className = 'btn sm'; b.style.marginTop = '8px';
     b.textContent = `Split into ${planSegments(i.title).length} separate stops`; b.addEventListener('click', () => splitItem(i)); $('.hero .in').append(b);
@@ -744,6 +749,145 @@ async function placeItem(i, sug) {
   commit();
 }
 
+
+/* ---------- costs & budget ---------- */
+const COST_CATS = {travel: 'Travel', stay: 'Accommodation', sight: 'Sightseeing & tickets', food: 'Meals', local: 'Local travel', inc: 'Incidentals', other: 'Other'};
+const ALLOW = [['food', 'Meals'], ['local', 'Local travel'], ['inc', 'Incidentals']];
+const catOfType = t => JOURNEY.has(t) ? 'travel' : t === 'stay' ? 'stay' : t === 'sight' || t === 'event' ? 'sight' : t === 'food' ? 'food' : 'other';
+const CURS = ['GBP', 'EUR', 'NZD', 'AUD', 'USD'];
+const amt = v => { const s = String(v ?? '').replace(/,/g, '').trim(); if (s === '') return null; const x = parseFloat(s); return isFinite(x) && x >= 0 ? Math.round(x * 100) / 100 : null; };
+const money = (v, c) => { if (v == null) return '–'; try { return new Intl.NumberFormat(undefined, {style: 'currency', currency: c || 'EUR', minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2}).format(v); } catch { return (c || '') + ' ' + v.toFixed(2); } };
+const cfgB = () => (S.user.cfg && S.user.cfg.budget) || {};
+const normCur = (v, d) => { const s = String(v || '').trim().toUpperCase(); return /^[A-Z]{3}$/.test(s) ? s : d; };
+const guessCur = i => { const p = i && (i.place || i.from) || {}; const t = (p.addr || '') + ' ' + ((i && i.city) || ''); return /London|\bUK\b|England|United Kingdom/i.test(t) ? 'GBP' : (S.prefs.lastCur || cfgB().cur || 'EUR'); };
+const curList = () => `<datalist id="curs">${CURS.map(c => `<option value="${c}">`).join('')}</datalist>`;
+function tripitCost(i) {
+  const raw = i.details && i.details['Total cost']; if (raw == null || raw === '') return null;
+  const s = String(raw), m = s.match(/(\d[\d,]*\.?\d*)/); if (!m) return null;
+  const cur = /€|EUR/i.test(s) ? 'EUR' : /£|GBP/i.test(s) ? 'GBP' : ((/\b([A-Z]{3})\b/.exec(s) || [])[1] || null);
+  return {amount: amt(m[1]), cur, raw: s};
+}
+const diffText = c => c && c.p != null && c.a != null ? (c.a === c.p ? 'On budget' : `${money(Math.abs(c.a - c.p), c.cur)} ${c.a > c.p ? 'over' : 'under'} plan`) : '';
+function costChip(id) {
+  const c = S.user.costs && S.user.costs[id]; if (!c || (c.p == null && c.a == null)) return '';
+  return `<span><b>Cost</b>${c.p != null ? 'Plan ' + esc(money(c.p, c.cur)) : ''}${c.p != null && c.a != null ? ' · ' : ''}${c.a != null ? 'Actual ' + esc(money(c.a, c.cur)) : ''}</span>`;
+}
+function costSection(i) {
+  if (!i || i.type === 'plan') return '';
+  const c = (S.user.costs || {})[i.id] || {}, def = catOfType(i.type), tc = tripitCost(i), cur = c.cur || (tc && tc.cur) || guessCur(i);
+  return `<div class="sec" id="costsec"><h4>Cost</h4>
+    <div class="costg"><div class="f"><label for="c-p">Planned</label><input id="c-p" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${c.p ?? ''}"></div>
+    <div class="f"><label for="c-a">Actual</label><input id="c-a" inputmode="decimal" autocomplete="off" placeholder="0.00" value="${c.a ?? ''}"></div>
+    <div class="f"><label for="c-cur">Currency</label><input id="c-cur" list="curs" maxlength="3" autocomplete="off" autocapitalize="characters" value="${esc(cur)}"></div>
+    <div class="f"><label for="c-cat">Cost type</label><select id="c-cat">${Object.entries(COST_CATS).map(([k, v]) => `<option value="${k}" ${(c.cat || def) === k ? 'selected' : ''}>${v}</option>`).join('')}</select></div></div>${curList()}
+    ${tc && tc.amount != null && c.p == null ? `<p class="src" style="margin:0 0 8px">The TripIt booking lists a total of ${esc(tc.raw)}. <button class="btn sm" id="c-tp" type="button">Use as planned</button></p>` : ''}
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn pri" id="c-save" type="button">Save cost</button><span class="src" id="c-diff" style="margin:0">${esc(diffText(c))}</span></div></div>`;
+}
+function bindCost(i) {
+  const sv = $('#c-save'); if (!sv) return;
+  const tp = $('#c-tp'), tc = tripitCost(i);
+  if (tp) tp.addEventListener('click', () => { $('#c-p').value = tc.amount; if (tc.cur) $('#c-cur').value = tc.cur; });
+  sv.addEventListener('click', () => {
+    const p = amt($('#c-p').value), a = amt($('#c-a').value), cur = normCur($('#c-cur').value, guessCur(i)), cat = $('#c-cat').value;
+    if (($('#c-p').value.trim() && p == null) || ($('#c-a').value.trim() && a == null)) { toast('Enter amounts as numbers, e.g. 12.50'); return; }
+    S.prefs.lastCur = cur; savePrefs();
+    const rec = {cur}; if (p != null) rec.p = p; if (a != null) rec.a = a; if (cat !== catOfType(i.type)) rec.cat = cat;
+    setRec('cost:' + i.id, p == null && a == null && !rec.cat ? null : rec); commit();
+    $('#c-cur').value = cur; $('#c-diff').textContent = diffText(rec); toast(p == null && a == null ? 'Cost cleared' : 'Cost saved');
+  });
+}
+function dayAllow(d) {
+  const day = (S.user.days || {})[d] || {}, def = cfgB(), o = {cur: day.cur || def.cur || guessCur(null)};
+  for (const [k] of ALLOW) o[k] = {p: day.p && day.p[k] != null ? day.p[k] : (def.daily && def.daily[k] != null ? def.daily[k] : null), a: day.a && day.a[k] != null ? day.a[k] : null, own: !!(day.p && day.p[k] != null)};
+  return o;
+}
+function itemCostList() {
+  const out = [];
+  for (const [id, c] of Object.entries(S.user.costs || {})) { const it = findAny(id); if (it && it.type !== 'plan') out.push({id, it, c, date: it.date, cat: c.cat || catOfType(it.type), cur: c.cur || 'EUR'}); }
+  return out;
+}
+function costRows() {
+  const [start, end] = tripRange(), rows = [];
+  for (const x of itemCostList()) rows.push({date: x.date, label: titleOf(x.it), cat: x.cat, cur: x.cur, p: x.c.p ?? null, a: x.c.a ?? null});
+  const n = dayDiff(start, end) + 1;
+  for (let k = 0; k < n; k++) { const d = addDays(start, k), al = dayAllow(d); for (const [c, nm] of ALLOW) if (al[c].p != null || al[c].a != null) rows.push({date: d, label: 'Daily ' + nm.toLowerCase(), cat: c, cur: al.cur, p: al[c].p, a: al[c].a, allow: true}); }
+  return rows;
+}
+const sumMap = (rows, f) => { const m = {}; for (const r of rows) { const o = m[r.cur] = m[r.cur] || {p: 0, a: 0}; o.p += r.p || 0; o.a += r.a || 0; } return m; };
+const fmtMap = (m, k) => { const e = Object.entries(m).filter(([, v]) => v[k]); return e.length ? e.map(([c, v]) => money(Math.round(v[k] * 100) / 100, c)).join(' + ') : '–'; };
+function dayBudget(d) {
+  const rows = costRows().filter(r => r.date === d), items = rows.filter(r => !r.allow), al = rows.filter(r => r.allow);
+  const day = (S.user.days || {})[d] || {}, a = dayAllow(d);
+  const any = rows.some(r => r.p != null || r.a != null);
+  const line = any ? `Planned <b>${esc(fmtMap(sumMap(rows), 'p'))}</b> · Actual <b>${esc(fmtMap(sumMap(rows), 'a'))}</b>` : '<span class="src" style="margin:0">No costs entered for this day.</span>';
+  const brk = any && items.length && al.length ? `<p class="src" style="margin:4px 0 0">Planned: activities ${esc(fmtMap(sumMap(items), 'p'))} · allowances ${esc(fmtMap(sumMap(al), 'p'))}</p>` : '';
+  return `<div class="sec" id="dbud"><h4>Day budget</h4><div>${line}</div>${brk}
+    <details style="margin-top:8px" ${S.dbOpen === d ? 'open' : ''}><summary style="cursor:pointer;color:var(--accent,#0a6);font-weight:600;min-height:32px">Allowances &amp; spending</summary>
+    <div class="bgrid"><span></span><b>Allowance</b><b>Spent</b>
+    ${ALLOW.map(([k, nm]) => `<label for="b-p-${k}">${nm}</label><input id="b-p-${k}" inputmode="decimal" autocomplete="off" placeholder="${a[k].p != null && !a[k].own ? a[k].p : '0'}" value="${a[k].own ? a[k].p : ''}" aria-label="${nm} allowance"><input id="b-a-${k}" inputmode="decimal" autocomplete="off" placeholder="0" value="${a[k].a ?? ''}" aria-label="${nm} spent">`).join('')}</div>
+    <div class="f" style="display:grid;gap:4px;margin:10px 0"><label for="b-cur">Currency</label><input id="b-cur" list="curs" maxlength="3" autocapitalize="characters" value="${esc(a.cur)}"></div>${curList()}
+    <p class="src" style="margin:0 0 8px">Leave an allowance empty to use the trip default (set on the Trip costs page). Spent is what you actually spend on these during the day.</p>
+    <button class="btn pri" id="b-save" type="button">Save day budget</button></details></div>`;
+}
+function bindDayBudget(d) {
+  const sv = $('#b-save'); if (!sv) return;
+  sv.addEventListener('click', () => {
+    const p = {}, a = {}; let bad = false;
+    for (const [k] of ALLOW) { const pv = $('#b-p-' + k).value, av = $('#b-a-' + k).value; const x = amt(pv), y = amt(av); if ((pv.trim() && x == null) || (av.trim() && y == null)) bad = true; if (x != null) p[k] = x; if (y != null) a[k] = y; }
+    if (bad) { toast('Enter amounts as numbers, e.g. 12.50'); return; }
+    const cur = normCur($('#b-cur').value, dayAllow(d).cur); S.prefs.lastCur = cur; savePrefs();
+    const empty = !Object.keys(p).length && !Object.keys(a).length;
+    setRec('day:' + d, empty ? null : {cur, p, a}); S.dbOpen = d; commit(); renderDay(d); toast('Day budget saved');
+  });
+}
+function renderCosts() {
+  clearMaps();
+  const rows = costRows(), cfg = cfgB(), [start, end] = tripRange(), n = dayDiff(start, end) + 1;
+  const curs = [...new Set(rows.map(r => r.cur))], rep = cfg.rep && /^[A-Z]{3}$/.test(cfg.rep) ? cfg.rep : '', rates = cfg.rates || {};
+  const canConv = rep && curs.every(c => c === rep || rates[c] > 0);
+  const tbl = (title, rs, conv) => {
+    const by = {}; for (const r of rs) { const o = by[r.cat] = by[r.cat] || {p: 0, a: 0}; const f = conv ? (r.cur === rep ? 1 : rates[r.cur]) : 1; o.p += (r.p || 0) * f; o.a += (r.a || 0) * f; }
+    const cur = conv ? rep : rs[0].cur; let tp = 0, ta = 0;
+    const body = Object.keys(COST_CATS).filter(k => by[k] && (by[k].p || by[k].a)).map(k => { tp += by[k].p; ta += by[k].a; return `<tr><td>${COST_CATS[k]}</td><td>${esc(money(Math.round(by[k].p * 100) / 100, cur))}</td><td>${esc(money(Math.round(by[k].a * 100) / 100, cur))}</td><td>${esc(money(Math.round((by[k].p - by[k].a) * 100) / 100, cur))}</td></tr>`; }).join('');
+    return `<div class="sec"><h4>${esc(title)}</h4><table class="ctab"><thead><tr><th></th><th>Planned</th><th>Actual</th><th>Left</th></tr></thead><tbody>${body}</tbody><tfoot><tr><td>Total</td><td>${esc(money(Math.round(tp * 100) / 100, cur))}</td><td>${esc(money(Math.round(ta * 100) / 100, cur))}</td><td>${esc(money(Math.round((tp - ta) * 100) / 100, cur))}</td></tr></tfoot></table></div>`;
+  };
+  const tables = !rows.some(r => r.p != null || r.a != null) ? '<div class="sec"><p style="margin:0">No costs entered yet. Open any activity and add a planned or actual cost, or set a daily allowance below.</p></div>'
+    : (canConv && curs.length > 0 ? tbl(`Whole trip in ${rep}`, rows, true) : '') + curs.map(c => tbl(curs.length > 1 || !canConv ? `Whole trip · ${c}` : `Original currency · ${c}`, rows.filter(r => r.cur === c), false)).join('');
+  const dd = cfg.daily || {}, dcur = cfg.cur || S.prefs.lastCur || 'EUR';
+  view().innerHTML = header('Trip costs', 'Planned and actual spending', '#') + `<div class="wrap">${tables}
+    <p class="src" style="margin:-4px 2px 12px">“Left” is planned minus actual. Stays count on the check-in day; daily allowances count for every day of the trip (${n} days).</p>
+    <div class="sec"><h4>Default daily allowance</h4><p class="src" style="margin:0 0 8px">Applied to every day unless you set a different one on that day's page.</p>
+      <div class="bgrid"><span></span><b>Per day</b><span></span>${ALLOW.map(([k, nm]) => `<label for="d-${k}">${nm}</label><input id="d-${k}" inputmode="decimal" autocomplete="off" placeholder="0" value="${dd[k] ?? ''}"><span></span>`).join('')}</div>
+      <div class="f" style="display:grid;gap:4px;margin:10px 0"><label for="d-cur">Currency</label><input id="d-cur" list="curs" maxlength="3" autocapitalize="characters" value="${esc(dcur)}"></div>${curList()}
+      <button class="btn pri" id="d-save" type="button">Save allowance</button></div>
+    <div class="sec"><h4>Show everything in one currency</h4><p class="src" style="margin:0 0 8px">Optional. Enter your own exchange rates, then the totals are also shown in one currency.</p>
+      <div class="f" style="display:grid;gap:4px;margin-bottom:10px"><label for="r-rep">Total currency</label><input id="r-rep" list="curs" maxlength="3" autocapitalize="characters" value="${esc(rep)}" placeholder="e.g. NZD"></div>
+      <div id="r-rates"></div><button class="btn pri" id="r-save" type="button">Save currency settings</button></div>
+    <div class="links"><button class="btn" id="csv" type="button">Copy as CSV</button></div></div>`;
+  const drawRates = () => {
+    const repv = normCur($('#r-rep').value, ''), need = curs.filter(c => c !== repv);
+    $('#r-rates').innerHTML = repv && need.length ? need.map(c => `<div class="f" style="display:grid;gap:4px;margin-bottom:10px"><label for="r-${c}">1 ${c} = ? ${repv}</label><input id="r-${c}" inputmode="decimal" autocomplete="off" value="${rates[c] ?? ''}"></div>`).join('') : (repv ? '' : '<p class="src">Enter a currency to convert to.</p>');
+  };
+  drawRates(); $('#r-rep').addEventListener('input', drawRates);
+  $('#d-save').addEventListener('click', () => {
+    const daily = {}; let bad = false;
+    for (const [k] of ALLOW) { const v = $('#d-' + k).value, x = amt(v); if (v.trim() && x == null) bad = true; if (x != null) daily[k] = x; }
+    if (bad) { toast('Enter amounts as numbers, e.g. 30'); return; }
+    const cur = normCur($('#d-cur').value, dcur); S.prefs.lastCur = cur; savePrefs();
+    setRec('cfg:budget', {...cfgB(), daily, cur}); commit(); renderCosts(); toast('Allowance saved');
+  });
+  $('#r-save').addEventListener('click', () => {
+    const repv = normCur($('#r-rep').value, ''), r = {};
+    for (const c of curs) { if (c === repv) continue; const el = $('#r-' + c); const x = el ? parseFloat(el.value) : NaN; if (isFinite(x) && x > 0) r[c] = x; }
+    setRec('cfg:budget', {...cfgB(), rep: repv, rates: r}); commit(); renderCosts(); toast('Saved');
+  });
+  $('#csv').addEventListener('click', async () => {
+    const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const csv = ['Date,Item,Type,Currency,Planned,Actual', ...rows.sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0).map(r => [r.date, q(r.label), q(COST_CATS[r.cat]), r.cur, r.p ?? '', r.a ?? ''].join(','))].join('\n');
+    try { await navigator.clipboard.writeText(csv); toast('Copied – paste into a spreadsheet'); } catch { toast('Could not copy'); }
+  });
+  window.scrollTo(0, 0);
+}
 
 /* ---------- day plan text <-> map stops ---------- */
 const norm = s => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -1328,6 +1472,7 @@ function route() {
   if ((m = h.match(/^edit-(.+)$/))) return renderForm(m[1]);
   if (h === 'settings') return renderSettings();
   if (h === 'docs') return renderDocs();
+  if (h === 'costs') return renderCosts();
   renderHome();
 }
 window.addEventListener('hashchange', route);

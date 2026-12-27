@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.9.0';
+const VERSION = '1.9.1';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -752,7 +752,7 @@ async function placeItem(i, sug) {
 
 /* ---------- costs & budget ---------- */
 const COST_CATS = {travel: 'Travel', stay: 'Accommodation', sight: 'Sightseeing & tickets', food: 'Meals', local: 'Local travel', inc: 'Incidentals', other: 'Other'};
-const ALLOW = [['food', 'Meals'], ['local', 'Local travel'], ['inc', 'Incidentals']];
+const ALLOW = [['stay', 'Accommodation'], ['food', 'Meals'], ['local', 'Local travel'], ['inc', 'Incidentals']];
 const catOfType = t => JOURNEY.has(t) ? 'travel' : t === 'stay' ? 'stay' : t === 'sight' || t === 'event' ? 'sight' : t === 'food' ? 'food' : 'other';
 const CURS = ['GBP', 'EUR', 'NZD', 'AUD', 'USD'];
 const amt = v => { const s = String(v ?? '').replace(/,/g, '').trim(); if (s === '') return null; const x = parseFloat(s); return isFinite(x) && x >= 0 ? Math.round(x * 100) / 100 : null; };
@@ -797,8 +797,13 @@ function bindCost(i) {
   });
 }
 function dayAllow(d) {
-  const day = (S.user.days || {})[d] || {}, def = cfgB(), o = {cur: day.cur || def.cur || guessCur(null)};
-  for (const [k] of ALLOW) o[k] = {p: day.p && day.p[k] != null ? day.p[k] : (def.daily && def.daily[k] != null ? def.daily[k] : null), a: day.a && day.a[k] != null ? day.a[k] : null, own: !!(day.p && day.p[k] != null)};
+  const day = (S.user.days || {})[d] || {}, def = cfgB(), base = day.cur || def.cur || guessCur(null), o = {cur: base};
+  for (const [k] of ALLOW) {
+    const own = !!(day.p && day.p[k] != null), dp = def.daily && def.daily[k] != null ? def.daily[k] : null;
+    const cur = (day.c && day.c[k]) || base;
+    // A trip default stays in the trip default's currency, whatever the row is set to.
+    o[k] = {cur, pc: own ? cur : (def.cur || base), p: own ? day.p[k] : dp, dp, a: day.a && day.a[k] != null ? day.a[k] : null, own};
+  }
   return o;
 }
 function itemCostList() {
@@ -810,7 +815,15 @@ function costRows() {
   const [start, end] = tripRange(), rows = [];
   for (const x of itemCostList()) rows.push({date: x.date, label: titleOf(x.it), cat: x.cat, cur: x.cur, p: x.c.p ?? null, a: x.c.a ?? null});
   const n = dayDiff(start, end) + 1;
-  for (let k = 0; k < n; k++) { const d = addDays(start, k), al = dayAllow(d); for (const [c, nm] of ALLOW) if (al[c].p != null || al[c].a != null) rows.push({date: d, label: 'Daily ' + nm.toLowerCase(), cat: c, cur: al.cur, p: al[c].p, a: al[c].a, allow: true}); }
+  for (let k = 0; k < n; k++) {
+    const d = addDays(start, k), al = dayAllow(d);
+    for (const [c, nm] of ALLOW) {
+      const {p, a, pc, cur} = al[c], row = {date: d, label: 'Daily ' + nm.toLowerCase(), cat: c, allow: true};
+      if (p == null && a == null) continue;
+      if (p == null || a == null || pc === cur) rows.push({...row, cur: a == null ? pc : cur, p, a});
+      else rows.push({...row, cur: pc, p, a: null}, {...row, cur, p: null, a});
+    }
+  }
   return rows;
 }
 const sumMap = (rows, f) => { const m = {}; for (const r of rows) { const o = m[r.cur] = m[r.cur] || {p: 0, a: 0}; o.p += r.p || 0; o.a += r.a || 0; } return m; };
@@ -823,21 +836,19 @@ function dayBudget(d) {
   const brk = any && items.length && al.length ? `<p class="src" style="margin:4px 0 0">Planned: activities ${esc(fmtMap(sumMap(items), 'p'))} · allowances ${esc(fmtMap(sumMap(al), 'p'))}</p>` : '';
   return `<div class="sec" id="dbud"><h4>Day budget</h4><div>${line}</div>${brk}
     <details style="margin-top:8px" ${S.dbOpen === d ? 'open' : ''}><summary style="cursor:pointer;color:var(--accent,#0a6);font-weight:600;min-height:32px">Allowances &amp; spending</summary>
-    <div class="bgrid"><span></span><b>Allowance</b><b>Spent</b>
-    ${ALLOW.map(([k, nm]) => `<label for="b-p-${k}">${nm}</label><input id="b-p-${k}" inputmode="decimal" autocomplete="off" placeholder="${a[k].p != null && !a[k].own ? a[k].p : '0'}" value="${a[k].own ? a[k].p : ''}" aria-label="${nm} allowance"><input id="b-a-${k}" inputmode="decimal" autocomplete="off" placeholder="0" value="${a[k].a ?? ''}" aria-label="${nm} spent">`).join('')}</div>
-    <div class="f" style="display:grid;gap:4px;margin:10px 0"><label for="b-cur">Currency</label><input id="b-cur" list="curs" maxlength="3" autocapitalize="characters" value="${esc(a.cur)}"></div>${curList()}
-    <p class="src" style="margin:0 0 8px">Leave an allowance empty to use the trip default (set on the Trip costs page). Spent is what you actually spend on these during the day.</p>
+    <div class="bgrid cur"><span></span><b>Allowance</b><b>Spent</b><b>Currency</b>
+    ${ALLOW.map(([k, nm]) => { const r = a[k], ph = r.dp == null ? '0' : (r.cur === (cfgB().cur || a.cur) ? '' : ({EUR: '€', GBP: '£', USD: '$'}[cfgB().cur] || '')) + r.dp; return `<label for="b-p-${k}">${nm}</label><input id="b-p-${k}" inputmode="decimal" autocomplete="off" placeholder="${esc(ph)}" value="${r.own ? r.p : ''}" aria-label="${nm} allowance"><input id="b-a-${k}" inputmode="decimal" autocomplete="off" placeholder="0" value="${r.a ?? ''}" aria-label="${nm} spent"><select id="b-c-${k}" aria-label="${nm} currency">${[...new Set([...CURS, 'SGD', r.cur])].map(c => `<option ${c === r.cur ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>`; }).join('')}</div>
+    <p class="src" style="margin:10px 0 8px">Each row's currency applies to the amounts you type in it. Leave an allowance empty to use the trip default (set on the Trip costs page). Spent is what you actually spend during the day.</p>
     <button class="btn pri" id="b-save" type="button">Save day budget</button></details></div>`;
 }
 function bindDayBudget(d) {
   const sv = $('#b-save'); if (!sv) return;
   sv.addEventListener('click', () => {
-    const p = {}, a = {}; let bad = false;
-    for (const [k] of ALLOW) { const pv = $('#b-p-' + k).value, av = $('#b-a-' + k).value; const x = amt(pv), y = amt(av); if ((pv.trim() && x == null) || (av.trim() && y == null)) bad = true; if (x != null) p[k] = x; if (y != null) a[k] = y; }
+    const p = {}, a = {}, c = {}; let bad = false; const now = dayAllow(d), tripCur = cfgB().cur || now.cur;
+    for (const [k] of ALLOW) { const pv = $('#b-p-' + k).value, av = $('#b-a-' + k).value; const x = amt(pv), y = amt(av); if ((pv.trim() && x == null) || (av.trim() && y == null)) bad = true; if (x != null) p[k] = x; if (y != null) a[k] = y; const rc = $('#b-c-' + k).value; if (x != null || y != null || rc !== tripCur) c[k] = rc; }
     if (bad) { toast('Enter amounts as numbers, e.g. 12.50'); return; }
-    const cur = normCur($('#b-cur').value, dayAllow(d).cur); S.prefs.lastCur = cur; savePrefs();
-    const empty = !Object.keys(p).length && !Object.keys(a).length;
-    setRec('day:' + d, empty ? null : {cur, p, a}); S.dbOpen = d; commit(); renderDay(d); toast('Day budget saved');
+    const empty = !Object.keys(p).length && !Object.keys(a).length && !Object.keys(c).length;
+    setRec('day:' + d, empty ? null : {cur: now.cur, c, p, a}); S.dbOpen = d; commit(); renderDay(d); toast('Day budget saved');
   });
 }
 function renderCosts() {

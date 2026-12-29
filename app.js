@@ -1,7 +1,7 @@
 /* Europe Trip Planner – single-page iPhone web app. Data: encrypted itinerary + on-device additions. */
 {
 'use strict';
-const VERSION = '1.9.1';
+const VERSION = '1.9.2';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -752,7 +752,7 @@ async function placeItem(i, sug) {
 
 /* ---------- costs & budget ---------- */
 const COST_CATS = {travel: 'Travel', stay: 'Accommodation', sight: 'Sightseeing & tickets', food: 'Meals', local: 'Local travel', inc: 'Incidentals', other: 'Other'};
-const ALLOW = [['stay', 'Accommodation'], ['food', 'Meals'], ['local', 'Local travel'], ['inc', 'Incidentals']];
+const ALLOW = [['stay', 'Accommodation'], ['sight', 'Sightseeing'], ['food', 'Meals'], ['local', 'Local travel'], ['inc', 'Incidentals']];
 const catOfType = t => JOURNEY.has(t) ? 'travel' : t === 'stay' ? 'stay' : t === 'sight' || t === 'event' ? 'sight' : t === 'food' ? 'food' : 'other';
 const CURS = ['GBP', 'EUR', 'NZD', 'AUD', 'USD'];
 const amt = v => { const s = String(v ?? '').replace(/,/g, '').trim(); if (s === '') return null; const x = parseFloat(s); return isFinite(x) && x >= 0 ? Math.round(x * 100) / 100 : null; };
